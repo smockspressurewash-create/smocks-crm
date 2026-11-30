@@ -105,7 +105,7 @@ const classifyTrigger = (labelRaw: string): string | null => {
   if (/unassigned|no crew assigned/.test(t)) return "owner_unassigned_job";
   if (/new (lead|inquiry|customer)|lead (form )?submitted|inquiry submitted/.test(t)) return "new_lead";
   if (/expir/.test(t)) return "estimate_expiring";
-  if (/24h before|before.*scheduled job/.test(t)) return "job_reminder";
+  if (/24h before|before.*scheduled job|(day|night|evening)[- ]before|1[- ]?day[- ]before|before (the |their |each |a |every )?(trash|can|job|visit|cleaning|service|appointment|pickup)/.test(t)) return "job_reminder";
   if (/job day morning|morning of/.test(t)) return "job_reminder_morning";
   if (/crew start/.test(t)) return "crew_starts";
   if (/job complete.*3rd|3rd.*job complete/.test(t)) return "referral_ask";
@@ -232,7 +232,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
     // outbound SMS/email automation pass for EVERY owner on this deployment,
     // on demand, repeatable at will. Fail closed instead — no secret
     // configured means no unauthenticated cron access, not "allow anyone."
-    const secret = context.env.AUTOMATIONS_CRON_SECRET;
+    const secret = context.env.AUTOMATIONS_CRON_SECRET || context.env.REMINDERS_CRON_SECRET;
     if (!secret) return json({ error: "AUTOMATIONS_CRON_SECRET is not configured — set it in the Cloudflare Pages dashboard to enable the cron endpoint, or call this with an owner's own session token instead." }, 403);
     const key = new URL(context.request.url).searchParams.get("key");
     if (key !== secret) return json({ error: "Invalid key" }, 403);
@@ -467,6 +467,7 @@ const runForOwner = async (ownerId: string, serviceRoleKey: string, env: Record<
         if (dir.channel === "sms" && cand.customer.smsOptOut) continue;
         // Trash can stops only when the automation is switched on for them.
         if (cand.job?.serviceCategory === "trash_can" && !auto.includeTrashCans) continue;
+        if (auto.onlyTrashCans && cand.job?.serviceCategory !== "trash_can") continue;
         // Testing Mode: never message a customer marked Test Client — same
         // rule the app's own send path (lib/messaging.ts) follows.
         if (settings.testModeEnabled && cand.customer.isTestClient) continue;

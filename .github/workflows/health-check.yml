@@ -22,7 +22,7 @@ jobs:
       - name: Run the health check
         env:
           APP_URL: ${{ vars.APP_URL || 'https://smocks-crm.pages.dev' }}
-          KEY: ${{ secrets.HEALTH_CHECK_KEY }}
+          KEY: ${{ secrets.HEALTH_CHECK_KEY || secrets.REMINDERS_CRON_SECRET }}
         run: |
           if [ -z "$KEY" ]; then echo "::error::Set the HEALTH_CHECK_KEY secret (same value as in Cloudflare Pages)."; exit 1; fi
           code=$(curl -s -o out.json -w "%{http_code}" --max-time 300 "$APP_URL/api/alfred-health?key=$KEY")

@@ -1,0 +1,43 @@
+# Background scheduler. Cloudflare Pages has no built-in cron, so this pings
+# the two endpoints that send scheduled texts:
+#   /api/check-reminders  Alfred reminders, bulk texts, birthday texts
+#   /api/run-automations  automations set to "send without asking me"
+#
+# check-reminders runs without a key until REMINDERS_CRON_SECRET is set in
+# Cloudflare. run-automations needs that key (or AUTOMATIONS_CRON_SECRET).
+# Settings (repo -> Settings -> Secrets and variables -> Actions):
+#   secrets.REMINDERS_CRON_SECRET  same value as REMINDERS_CRON_SECRET in Cloudflare Pages
+#   vars.APP_URL                   the live site (default https://smocks-crm.pages.dev)
+name: Scheduler
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: scheduler
+  cancel-in-progress: false
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Send due reminders
+        env:
+          APP_URL: ${{ vars.APP_URL || 'https://smocks-crm.pages.dev' }}
+          KEY: ${{ secrets.REMINDERS_CRON_SECRET }}
+        run: |
+          code=$(curl -s -o r.json -w "%{http_code}" --max-time 240 "$APP_URL/api/check-reminders?key=$KEY")
+          echo "check-reminders HTTP $code"; head -c 600 r.json; echo
+          case "$code" in 2??) ;; *) echo "::error::check-reminders failed (HTTP $code)"; exit 1 ;; esac
+      - name: Run background automations
+        if: ${{ always() }}
+        env:
+          APP_URL: ${{ vars.APP_URL || 'https://smocks-crm.pages.dev' }}
+          KEY: ${{ secrets.REMINDERS_CRON_SECRET }}
+        run: |
+          if [ -z "$KEY" ]; then echo "::notice::Skipped: set REMINDERS_CRON_SECRET here and in Cloudflare to run automations in the background."; exit 0; fi
+          code=$(curl -s -o a.json -w "%{http_code}" --max-time 240 "$APP_URL/api/run-automations?key=$KEY")
+          echo "run-automations HTTP $code"; head -c 600 a.json; echo
+          case "$code" in 2??) ;; *) echo "::error::run-automations failed (HTTP $code)"; exit 1 ;; esac

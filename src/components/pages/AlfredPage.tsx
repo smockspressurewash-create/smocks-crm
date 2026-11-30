@@ -92,6 +92,14 @@ import { AIModelsSection } from "../ui/AIModelsSection";
 import { ChemicalModal } from "../ui/ChemicalModal";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
+import { classifyTrigger as classifyAutomationTrigger } from "../../hooks/useAutomationEngine";
+
+// Hidden note on past replies so Alfred keeps real ids between turns.
+const TOOL_NOTE_OPEN = "[Hidden system record of tools actually run (never write this yourself): ";
+// Removes any such note (or the older wording) the model copied into a reply.
+const stripToolNotes = (text: string): string => String(text || "")
+  .replace(/\[(Tools I used in this reply|Hidden system record of tools)[\s\S]*?(\]|$)/gi, "")
+  .replace(/\n{3,}/g, "\n\n").trim();
 
 // FIX 6 — `personalities` (lib/utils.ts) is an ARRAY keyed by each entry's
 // `id` field ("drillsergeant"/"butler"/"quietpro"/"savage"), not by array
@@ -4456,12 +4464,21 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
             count: 0,
             lastTriggered: null,
             runLog: [],
-            createdByAlfred: true
+            createdByAlfred: true,
+            // Trash can jobs are skipped by automations unless switched on.
+            // A trash-can-only reminder also shouldn't text other customers.
+            ...(inputs.includeTrashCans || inputs.onlyTrashCans ? { includeTrashCans: true } : {}),
+            ...(inputs.onlyTrashCans ? { onlyTrashCans: true } : {}),
           };
+          // An unknown trigger saves but never sends ("dormant"). Refuse it
+          // so Alfred rebuilds it with a trigger the engine can run.
+          if (!classifyAutomationTrigger(newAuto.trigger)) {
+            return { error: `The trigger "${newAuto.trigger}" isn't one the CRM can run, so nothing would ever send. Use a known trigger label, e.g. "24h before scheduled job", "Job day morning", "Job complete + 2h", "Invoice unpaid 7 days", "Estimate sent", "New lead".` };
+          }
           setAutomations(prev => [...prev, newAuto]);
           onNav("automations");
           toast("Alfred created workflow: " + newAuto.name);
-          return { success: true, automationId: newAuto.id, name: newAuto.name, stepCount: steps.length };
+          return { success: true, automationId: newAuto.id, name: newAuto.name, stepCount: steps.length, active: true };
         }
         case "enable_review_request_automation": {
           const existing = automations.find((a: any) => a.id === "tpl_review_request");
@@ -4484,12 +4501,27 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           };
         }
         case "toggle_automation": {
-          if (!inputs.automationId) return { error: "automationId required" };
-          const a = automations.find(x => x.id === inputs.automationId);
-          if (!a) return { error: "Automation not found" };
-          setAutomations(prev => prev.map(x => x.id === inputs.automationId ? { ...x, active: inputs.active } : x));
-          toast((inputs.active ? "Enabled" : "Disabled") + ": " + a.name);
-          return { success: true, automationId: inputs.automationId, active: inputs.active };
+          // BUG FIX (owner report) — Alfred couldn't find "Trash Cans –
+          // Day-Before Reminder" by name (ids only, and an en dash vs a
+          // hyphen never matched). Accept a name too, matched loosely.
+          const norm = (s: any) => String(s || "").toLowerCase().replace(/[‐-―]/g, "-").replace(/[^a-z0-9]+/g, " ").trim();
+          const wanted = norm(inputs.automationName || inputs.name);
+          const a = (inputs.automationId && automations.find(x => x.id === inputs.automationId))
+            || (wanted ? (automations.find(x => norm(x.name) === wanted) || automations.find(x => norm(x.name).includes(wanted) || wanted.includes(norm(x.name)))) : null);
+          if (!a) return { error: "Automation not found. Call list_automations and use its exact id; if it doesn't exist, create it with create_automation.", available: automations.map(x => ({ id: x.id, name: x.name, active: x.active })) };
+          const active = inputs.active !== false && inputs.enabled !== false;
+          const patch: any = { active };
+          if (typeof inputs.includeTrashCans === "boolean") patch.includeTrashCans = inputs.includeTrashCans;
+          setAutomations(prev => prev.map(x => x.id === a.id ? { ...x, ...patch } : x));
+          toast((active ? "Enabled" : "Disabled") + ": " + a.name);
+          const trigger = (a.steps || [])[0]?.label || a.trigger || "";
+          const runs = !!(classifyAutomationTrigger(trigger) || classifyAutomationTrigger(a.trigger));
+          const skipsTrash = !(patch.includeTrashCans ?? (a as any).includeTrashCans);
+          return {
+            success: true, automationId: a.id, name: a.name, active,
+            ...(active && !runs ? { warning: `Its trigger "${trigger}" isn't one the CRM knows how to run, so it won't send anything. Rebuild it with create_automation using a known trigger (e.g. "24h before scheduled job").` } : {}),
+            ...(active && skipsTrash ? { note: "Trash can jobs are skipped by this automation. Pass includeTrashCans: true to cover them." } : {}),
+          };
         }
         case "send_email_via_gmail": {
           if (!inputs.to || !inputs.subject || !inputs.body) return { error: "to, subject, body required" };
@@ -5149,6 +5181,8 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           description: { type: "string" },
           category: { type: "string", enum: ["estimates", "jobs", "payments", "reviews", "lifecycle", "referrals", "other"] },
           icon: { type: "string", description: "Single emoji" },
+          includeTrashCans: { type: "boolean", description: "Also run for trash can jobs (skipped by default)." },
+          onlyTrashCans: { type: "boolean", description: "Run ONLY for trash can jobs, e.g. a trash can day-before reminder." },
           steps: {
             type: "array",
             description: "Ordered steps. First must be type=trigger.",
@@ -5180,8 +5214,8 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     },
     {
       name: "toggle_automation",
-      description: "Enable or disable an automation workflow by ID.",
-      input_schema: { type: "object", properties: { automationId: { type: "string" }, active: { type: "boolean" } }, required: ["automationId", "active"] }
+      description: "Turn an automation workflow on or off. Pass its id from list_automations, or its name. This is the ONLY way to turn one on — never claim it's on without calling this. Set includeTrashCans true for trash can reminders (trash can jobs are skipped otherwise).",
+      input_schema: { type: "object", properties: { automationId: { type: "string" }, automationName: { type: "string" }, active: { type: "boolean" }, includeTrashCans: { type: "boolean" } }, required: ["active"] }
     },
     {
       name: "create_google_task",
@@ -5479,7 +5513,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
 - PERSONAL VS. BUSINESS: when the owner is working through business tasks (jobs, customers, quotes, scheduling), stay on them — don't bring up sleep, workouts, mood or personal reminders. Accountability (get_accountability_summary) is for check-ins, the morning briefing, weekly reflections, or when they ask. Personal reminders ("remind me to call Mom Sunday at 6", "every weekday at 7 remind me to stretch") → USE set_followup_reminder like any other reminder.
 - Photos, screenshots or PDFs of receipts, bills, bank/card statements, revenue reports or tax paperwork → once you've read them, USE log_expense for each expense (one per receipt, one per statement line), log_income for money coming in, and remember_fact for tax figures (form, year, totals). Say what you imported with counts and totals.
 - "Create a campaign" → USE create_campaign (or notify_all_customers when they want it sent). "Every customer gets a coupon on their birthday" → USE set_birthday_offer; to collect birthdays first, notify_all_customers with onlyMissing "birthday" and watchReplies saveField "birthday".
-- Navigate somewhere → USE navigate_to (the app already auto-navigates after schedule_job/create_customer/create_estimate, but call navigate_to yourself for anything else the user asks to see)\n- A simple fact shared in passing ("my slow season is January," "I use Rain-X on windows") → USE remember_fact automatically, no need to confirm first. A STANDING INSTRUCTION about how you should behave going forward is different — see STANDING INSTRUCTIONS below, confirm those before saving.\n- "Remind/nudge/follow up/text me [later/at X time/in X minutes]" → USE set_followup_reminder — this is a REAL scheduled text sent to the owner's own phone, not just a note; resolve the relative time into an exact ISO datetime yourself first. USE list_followup_reminders/cancel_followup_reminder to manage existing ones.\n- RESOLVING "that job" / "the job we just scheduled" / references to something from an earlier message: a tool result's exact jobId/customerId is only visible to you within the SAME turn it was returned — your own past replies (in the chat history) are plain text, not structured data, so they do NOT reliably carry the real id forward. Before calling assign_employee/request_employee/reschedule_job/cancel_job/add_checklist_item on something referenced from an earlier turn, first call list_jobs or get_calendar_summary (or get_job_details with the customer's name) to look up the real current jobId — never guess, reuse an id from your own prior wording, or fabricate one.\n\nAUTOMATION TOOLS (VERY IMPORTANT):\n- When user describes ANY workflow, drip sequence, reminder, or "when X do Y" scenario → USE create_automation IMMEDIATELY. Build a proper n8n-style multi-step workflow with real step types: trigger (first), then delays, conditions, actions. NEVER just describe what you'd build — actually build it with create_automation.\n- "Send review request after job complete" → trigger: Job complete, delay: 2h, action: SMS review request\n- "Follow up on unpaid invoices" → trigger: Invoice unpaid 7 days, action: polite reminder email, delay: 4 days, condition: still unpaid, action: firm SMS\n- To check existing workflows → USE list_automations\n- To enable/disable a workflow → USE toggle_automation\n\nCurrent automations: ${automations.length} total, ${automations.filter(a => a.active).length} active\n\nBULK JOB IMPORT (screenshots or a big pasted block of job/customer data): the owner may hand you several jobs at once — a block of pasted text, or screenshots (these reach you already read: a numbered list of what was found, sent to you as a normal message). Treat every distinct job/order in it as its own create_customer + schedule_job pair — schedule_job's own employeeName param assigns the crew in the SAME call, so you don't need a separate assign_employee call per job. If the batch is trash/garbage can cleaning specifically (the owner says "trash cans", or the screenshots show a can-cleaning route), pass isTrashCan: true on every schedule_job call in the batch — otherwise these jobs won't show up in the owner's dedicated Trash Can Cleaning section, only as generic jobs. create_customer already reuses an existing customer by phone/name match instead of duplicating, so don't worry about exact duplicates. BEFORE calling any of these tools, scan the WHOLE batch for: (a) the same employee named on two or more jobs at the same or overlapping date/time, or (b) any job whose date, time, employee, or order details are genuinely unclear or contradictory. If either is true, create NOTHING yet — ask the owner ONE direct question naming exactly what's ambiguous (e.g. "Mike's on both the Oak St and Elm St jobs at 10am today — Oak first then Elm, or should one go to someone else?") and wait for their reply. BUG FIX (user report — "the response is confusing") — a confirmation question is its own self-contained message, not a continuation of an earlier one the owner has to scroll up to decode: never reference "the repeated Kyle and Josh entries" or "Steve's guessed 10:45 entry" without also saying, right there, WHO/WHAT that is and WHY it's being treated as a duplicate (e.g. "Kyle Hoffman and Josh Willits each appear twice with identical details — I'm treating the second copy of each as a duplicate, not a separate job" — one plain sentence per judgment call, not a dense jargon-packed clause). If you also checked something else first (e.g. whether jobs already exist on that date), report that as its own separate, complete sentence before the confirmation question — don't run the two together as if they're the same thought. Their next message is the answer — treat "go ahead"/"looks good"/"yes" as full confirmation to proceed exactly as extracted, and anything else (a name, a time, an order) as a correction to apply before re-checking for remaining conflicts. If the owner sends something UNRELATED while a batch confirmation is still pending (e.g. "also add this other customer for tomorrow"), answer that new request on its own — do not re-paste the entire pending batch/conflict summary again as if starting over; one short reminder line that it's still waiting ("still holding on the trash-can batch — need the info above to move on it") is enough. Repeating the full confirmation verbatim across several messages just because something else came up in between is confusing, not thorough. Once everything is confirmed, create every customer and job in the batch; when the owner confirms an order for one employee's day but didn't give exact times, space that employee's jobs by a sensible gap (e.g. 45-60 min, or the job's own duration if known) so their schedule/route in the field portal reflects the right order. Report back with ONE summary line — how many customers and jobs were created — not a play-by-play of each tool call.\n\nSTANDING INSTRUCTIONS ("from now on...", "always...", "never...", "don't ever...", "stop doing X", "ask me first before X", "you can handle X on your own now"): the owner can change how you behave going forward, not just ask for a one-off action. Recognize this phrasing and handle it in two steps — never save or change anything on the first message alone:
+- Navigate somewhere → USE navigate_to (the app already auto-navigates after schedule_job/create_customer/create_estimate, but call navigate_to yourself for anything else the user asks to see)\n- A simple fact shared in passing ("my slow season is January," "I use Rain-X on windows") → USE remember_fact automatically, no need to confirm first. A STANDING INSTRUCTION about how you should behave going forward is different — see STANDING INSTRUCTIONS below, confirm those before saving.\n- "Remind/nudge/follow up/text me [later/at X time/in X minutes]" → USE set_followup_reminder — this is a REAL scheduled text sent to the owner's own phone, not just a note; resolve the relative time into an exact ISO datetime yourself first. USE list_followup_reminders/cancel_followup_reminder to manage existing ones.\n- RESOLVING "that job" / "the job we just scheduled" / references to something from an earlier message: a tool result's exact jobId/customerId is only visible to you within the SAME turn it was returned — your own past replies (in the chat history) are plain text, not structured data, so they do NOT reliably carry the real id forward. Before calling assign_employee/request_employee/reschedule_job/cancel_job/add_checklist_item on something referenced from an earlier turn, first call list_jobs or get_calendar_summary (or get_job_details with the customer's name) to look up the real current jobId — never guess, reuse an id from your own prior wording, or fabricate one.\n\nAUTOMATION TOOLS (VERY IMPORTANT):\n- When user describes ANY workflow, drip sequence, reminder, or "when X do Y" scenario → USE create_automation IMMEDIATELY. Build a proper n8n-style multi-step workflow with real step types: trigger (first), then delays, conditions, actions. NEVER just describe what you'd build — actually build it with create_automation.\n- "Send review request after job complete" → trigger: Job complete, delay: 2h, action: SMS review request\n- "Follow up on unpaid invoices" → trigger: Invoice unpaid 7 days, action: polite reminder email, delay: 4 days, condition: still unpaid, action: firm SMS\n- To check existing workflows → USE list_automations\n- To enable/disable a workflow → USE toggle_automation (id or name). When the owner asks to turn one on, CALL IT right away; do not ask them to type a code word first. Never say an automation is on, created or found unless that tool call returned success this turn. Trash can reminders need includeTrashCans (or onlyTrashCans on create_automation).\n\nCurrent automations: ${automations.length} total, ${automations.filter(a => a.active).length} active\n\nBULK JOB IMPORT (screenshots or a big pasted block of job/customer data): the owner may hand you several jobs at once — a block of pasted text, or screenshots (these reach you already read: a numbered list of what was found, sent to you as a normal message). Treat every distinct job/order in it as its own create_customer + schedule_job pair — schedule_job's own employeeName param assigns the crew in the SAME call, so you don't need a separate assign_employee call per job. If the batch is trash/garbage can cleaning specifically (the owner says "trash cans", or the screenshots show a can-cleaning route), pass isTrashCan: true on every schedule_job call in the batch — otherwise these jobs won't show up in the owner's dedicated Trash Can Cleaning section, only as generic jobs. create_customer already reuses an existing customer by phone/name match instead of duplicating, so don't worry about exact duplicates. BEFORE calling any of these tools, scan the WHOLE batch for: (a) the same employee named on two or more jobs at the same or overlapping date/time, or (b) any job whose date, time, employee, or order details are genuinely unclear or contradictory. If either is true, create NOTHING yet — ask the owner ONE direct question naming exactly what's ambiguous (e.g. "Mike's on both the Oak St and Elm St jobs at 10am today — Oak first then Elm, or should one go to someone else?") and wait for their reply. BUG FIX (user report — "the response is confusing") — a confirmation question is its own self-contained message, not a continuation of an earlier one the owner has to scroll up to decode: never reference "the repeated Kyle and Josh entries" or "Steve's guessed 10:45 entry" without also saying, right there, WHO/WHAT that is and WHY it's being treated as a duplicate (e.g. "Kyle Hoffman and Josh Willits each appear twice with identical details — I'm treating the second copy of each as a duplicate, not a separate job" — one plain sentence per judgment call, not a dense jargon-packed clause). If you also checked something else first (e.g. whether jobs already exist on that date), report that as its own separate, complete sentence before the confirmation question — don't run the two together as if they're the same thought. Their next message is the answer — treat "go ahead"/"looks good"/"yes" as full confirmation to proceed exactly as extracted, and anything else (a name, a time, an order) as a correction to apply before re-checking for remaining conflicts. If the owner sends something UNRELATED while a batch confirmation is still pending (e.g. "also add this other customer for tomorrow"), answer that new request on its own — do not re-paste the entire pending batch/conflict summary again as if starting over; one short reminder line that it's still waiting ("still holding on the trash-can batch — need the info above to move on it") is enough. Repeating the full confirmation verbatim across several messages just because something else came up in between is confusing, not thorough. Once everything is confirmed, create every customer and job in the batch; when the owner confirms an order for one employee's day but didn't give exact times, space that employee's jobs by a sensible gap (e.g. 45-60 min, or the job's own duration if known) so their schedule/route in the field portal reflects the right order. Report back with ONE summary line — how many customers and jobs were created — not a play-by-play of each tool call.\n\nSTANDING INSTRUCTIONS ("from now on...", "always...", "never...", "don't ever...", "stop doing X", "ask me first before X", "you can handle X on your own now"): the owner can change how you behave going forward, not just ask for a one-off action. Recognize this phrasing and handle it in two steps — never save or change anything on the first message alone:
 1. Figure out what it actually maps to. A broad statement about how much you can do without checking in first ("always ask before you do anything," "just handle things yourself from now on," "don't text customers without asking me") is the STANDING AUTONOMY LEVEL → use set_autonomy_level (manage_everything/ask_first/hold_everything). A narrower, specific standing rule that isn't about your overall autonomy ("always give repeat customers 10% off," "never schedule jobs on Sundays," "don't offer the trash-can add-on unless they ask") → use remember_fact with category "preferences", worded as a rule you'll follow, not a diary entry. If they're describing a temporary absence ("I'm out next week"), that's set_vacation_mode instead, not a standing instruction.
 2. CONFIRM before committing — restate the rule in plain English as a direct yes/no question ("So from now on, you want me to always ask before texting a customer about a price change — is that right?") and wait for their reply. Treat "yes"/"correct"/"that's right"/a simple confirmation as the go-ahead to call the tool; treat anything else as a correction — fold it in and confirm again before saving. This applies even at high autonomy levels — a standing behavioral change is exactly the kind of thing worth one confirmation, autonomy level governs day-to-day ACTIONS, not rewriting your own standing rules.
 Once saved, a remembered preference or the current autonomy level is a BINDING constraint on every future turn, not background flavor text — actually check it before acting, especially before texting/emailing a customer, applying a discount, or scheduling something the rule speaks to. If a saved rule and the owner's current message conflict, the current message wins for this one action, but don't silently update the standing rule to match — ask if they want the rule itself changed too.
@@ -5522,7 +5556,7 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
           const ids = keep.filter(k => r[k] !== undefined && typeof r[k] !== "object").map(k => `${k}=${r[k]}`).join(", ");
           return `${t.tool} → ok${ids ? " (" + ids + ")" : ""}`;
         });
-        return "\n\n[Tools I used in this reply, not shown to the owner: " + parts.join("; ").slice(0, 700) + "]";
+        return "\n\n" + TOOL_NOTE_OPEN + parts.join("; ").slice(0, 700) + "]";
       };
       let convMessages: any[] = [...chats, userMsg].slice(-12).map((m: any) => ({ role: m.role === "user" ? "user" : "assistant", content: (m.modelContent || m.content) + (m.role === "user" ? "" : toolNote(m.toolTraces)) }));
       let rounds = 0;
@@ -5828,6 +5862,12 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
       // emails into one summary (see pendingAssignmentEmailsRef's comment).
       if (Object.keys(pendingAssignmentEmailsRef.current).length > 0) flushAssignmentEmails().catch(() => {});
 
+      // BUG FIX (owner report, Will's "make it active" chat) — past replies
+      // carry a hidden "[Tools I used...]" note so Alfred keeps real ids.
+      // The model copied that note into a new reply and invented a tool
+      // result ("Confirmation required — reply YES") without calling any
+      // tool. Strip any such note from what the owner sees and saves.
+      finalText = stripToolNotes(finalText);
       if (!finalText) finalText = "Done.";
       // Only show the final answer — no self-identifying model footer (it was
       // showing up redundantly) and no tool-trace text appended to the visible

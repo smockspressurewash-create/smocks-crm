@@ -519,6 +519,20 @@ export const AUTOMATION_TEMPLATES = [
     ],
   },
   {
+    // Owner report (Will): wanted a day-before text for trash can customers.
+    // Trash can jobs are skipped by every other automation; this one runs
+    // only for them.
+    id: "tpl_trash_can_day_before", name: "Trash Can Day-Before Reminder",
+    trigger: "Day before trash can cleaning", action: "Send trash can reminder SMS",
+    description: "Texts trash can customers the day before their cleaning so they know to expect the crew. Only trash can jobs get it.",
+    includeTrashCans: true, onlyTrashCans: true,
+    steps: [
+      { id: uid(), type: "trigger", label: "Day before trash can cleaning", icon: "⏰" },
+      { id: uid(), type: "action",  label: "Send trash can reminder SMS", channel: "sms",
+        messageBody: "Hi {{first_name}}, heads up: we're cleaning your trash cans tomorrow. Please leave them out after pickup and we'll take care of the rest!" },
+    ],
+  },
+  {
     id: "tpl_payment_overdue", name: "Overdue Invoice Reminder",
     trigger: "Invoice overdue 7 days", action: "Send payment reminder SMS",
     description: "Nudges customers with an unpaid invoice a week past due.",
@@ -946,6 +960,8 @@ export const automationFromTemplate = (tpl: any): Automation => {
     active: true,
     sentLog: {},
     runLog: [],
+    ...(tpl.includeTrashCans ? { includeTrashCans: true } : {}),
+    ...(tpl.onlyTrashCans ? { onlyTrashCans: true } : {}),
   } as unknown as Automation;
 };
 

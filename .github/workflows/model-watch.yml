@@ -23,7 +23,7 @@ jobs:
       - name: Run the model watch
         env:
           APP_URL: ${{ vars.APP_URL || 'https://smocks-crm.pages.dev' }}
-          KEY: ${{ secrets.MODEL_WATCH_KEY }}
+          KEY: ${{ secrets.MODEL_WATCH_KEY || secrets.REMINDERS_CRON_SECRET }}
         run: |
           url="$APP_URL/api/model-watch"
           if [ -n "$KEY" ]; then url="$url?key=$KEY&force=1"; fi

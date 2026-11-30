@@ -38,9 +38,13 @@ export const onRequest = async (context: { request: Request; env: Record<string,
   // could hit this URL and set off reminder, bulk and birthday texts plus a
   // model watch. Fail closed until the secret is configured (same as the
   // model-watch fix).
-  if (!secret) return new Response(JSON.stringify({ error: "Set REMINDERS_CRON_SECRET in Cloudflare and pass it as ?key=" }), { status: 403, headers: { "Content-Type": "application/json" } });
+  // Follow-up (2026-11-30): failing closed stopped every reminder, bulk text
+  // and birthday text, because the secret was never set in Cloudflare. This
+  // endpoint only sends what is already due and claims each row before
+  // sending, so a stranger calling it can't send anything early or twice.
+  // Run without a key until the secret is set; require it once it is.
   const key = new URL(context.request.url).searchParams.get("key");
-  if (key !== secret) return new Response(JSON.stringify({ error: "Invalid key" }), { status: 403, headers: { "Content-Type": "application/json" } });
+  if (secret && key !== secret) return new Response(JSON.stringify({ error: "Invalid key" }), { status: 403, headers: { "Content-Type": "application/json" } });
 
   const headers = { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` };
 

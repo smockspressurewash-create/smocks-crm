@@ -143,7 +143,7 @@ type Category =
   | "estimate_declined" | "estimate_expired" | "job_cancelled" | "first_job_welcome"
   | "vip_thank_you" | "recurring_service_due" | "owner_reschedule_request" | "owner_unassigned_job";
 
-const classifyTrigger = (labelRaw: string): Category | null => {
+export const classifyTrigger = (labelRaw: string): Category | null => {
   const t = (labelRaw || "").toLowerCase();
   // These run FIRST because several of them would otherwise be swallowed by
   // a broader pattern further down — "Estimate expired" matches /expir/
@@ -159,7 +159,9 @@ const classifyTrigger = (labelRaw: string): Category | null => {
   if (/unassigned|no crew assigned/.test(t)) return "owner_unassigned_job";
   if (/new (lead|inquiry|customer)|lead (form )?submitted|inquiry submitted/.test(t)) return "new_lead";
   if (/expir/.test(t)) return "estimate_expiring";
-  if (/24h before|before.*scheduled job/.test(t)) return "job_reminder";
+  // "Day before trash can cleaning", "night before their visit" etc. used
+  // to match nothing, so the automation saved but never sent ("dormant").
+  if (/24h before|before.*scheduled job|(day|night|evening)[- ]before|1[- ]?day[- ]before|before (the |their |each |a |every )?(trash|can|job|visit|cleaning|service|appointment|pickup)/.test(t)) return "job_reminder";
   if (/job day morning|morning of/.test(t)) return "job_reminder_morning";
   if (/crew start/.test(t)) return "crew_starts";
   if (/job complete.*3rd|3rd.*job complete/.test(t)) return "referral_ask";
@@ -1256,6 +1258,7 @@ export function useAutomationEngine({
             // page). An automation only reaches them when it's switched on for
             // trash cans (Automations → "Include trash can jobs").
             if ((cand.job as any)?.serviceCategory === "trash_can" && !(auto as any).includeTrashCans) continue;
+            if ((auto as any).onlyTrashCans && (cand.job as any)?.serviceCategory !== "trash_can") continue;
             if (dir.conditions.some(c => !evalCondition(c, cand, { jobs, referrals, settings }))) continue;
             let ok: boolean;
             if (spec.direction === "before") {
