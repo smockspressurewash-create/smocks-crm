@@ -1180,6 +1180,15 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
                 {f.paidLunchBreaks ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}
               </button>
             </div>
+            <div className="flex items-center justify-between p-3 bg-black/40 border border-red-900/20 rounded-xl">
+              <div className="flex-1 min-w-0 pr-3">
+                <div className="text-sm font-medium">Automatic "On My Way" Texts</div>
+                <div className="text-[10px] text-white/50">{(f as any).autoOnMyWayText !== false ? "When the crew finishes a stop, the next customer today gets an \"on the way\" text" : "Crew send \"On My Way\" texts by tapping the button"}</div>
+              </div>
+              <button onClick={() => setF({ ...f, autoOnMyWayText: (f as any).autoOnMyWayText === false } as any)} className={"transition " + ((f as any).autoOnMyWayText !== false ? "text-red-400" : "text-white/30")}>
+                {(f as any).autoOnMyWayText !== false ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}
+              </button>
+            </div>
             <div>
               <label className="text-xs text-white/60 mb-2 block flex items-center gap-1">🎨 Brand Colors</label>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
