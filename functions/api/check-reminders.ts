@@ -25,6 +25,7 @@ import { runModelWatch } from "./_lib/modelWatch";
 import { getOwnerSecrets } from "./_lib/ownerSecrets";
 import { continueBulkSends, toE164 } from "./_lib/bulkTextSend";
 import { runBirthdayOffers } from "./_lib/birthdayOffers";
+import { runTrashDayTexts } from "./_lib/trashDayTexts";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 
@@ -68,10 +69,15 @@ export const onRequest = async (context: { request: Request; env: Record<string,
   };
   const bulk = await continueBulkSends(headers, twilioFor).catch((e: any) => ({ sent: 0, owners: 0, error: e?.message }));
   const birthdays = await runBirthdayOffers(headers, twilioFor, companyFor).catch((e: any) => ({ sent: 0, errors: [String(e?.message || e)] }));
+  // "Your trash can cleaning is today" texts (_lib/trashDayTexts.ts).
+  const trashDayRun = await runTrashDayTexts(headers, serviceRoleKey, twilioFor).catch((e: any) => ({ sent: 0, failed: 0, owners: 0, errors: [String(e?.message || e)] }));
+  if (trashDayRun.errors.length) console.warn("[check-reminders] trash day texts:", trashDayRun.errors.slice(0, 20).join(" | "));
+  // Counts only: this endpoint can be called without a key.
+  const trashDay = { sent: trashDayRun.sent, failed: trashDayRun.failed, owners: trashDayRun.owners };
 
   const dueRes = await fetch(`${SUPABASE_URL}/rest/v1/alfred_reminders?sent=eq.false&due_at=lte.${encodeURIComponent(new Date().toISOString())}&select=id,owner_id,phone,message,due_at,recurring`, { headers });
   const due = await dueRes.json().catch(() => []);
-  if (!Array.isArray(due) || due.length === 0) return new Response(JSON.stringify({ sent: 0, bulk, birthdays }), { headers: { "Content-Type": "application/json" } });
+  if (!Array.isArray(due) || due.length === 0) return new Response(JSON.stringify({ sent: 0, bulk, birthdays, trashDay }), { headers: { "Content-Type": "application/json" } });
 
   const settingsCache = new Map<string, any>();
   const getSettings = async (ownerId: string) => {
@@ -215,5 +221,5 @@ export const onRequest = async (context: { request: Request; env: Record<string,
     }
   }
 
-  return new Response(JSON.stringify({ sent: sentCount, errors, bulk, birthdays }), { headers: { "Content-Type": "application/json" } });
+  return new Response(JSON.stringify({ sent: sentCount, errors, bulk, birthdays, trashDay }), { headers: { "Content-Type": "application/json" } });
 };

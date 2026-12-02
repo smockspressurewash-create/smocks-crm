@@ -718,8 +718,13 @@ export const computeNextRecurringDate = (job: { recurringMode?: string; recurrin
   const mode = job.recurringMode || "preset";
   if (mode === "weekdays" && Array.isArray(job.recurringWeekdays) && job.recurringWeekdays.length > 0) {
     const wanted = new Set(job.recurringWeekdays);
-    const d = new Date(from);
+    // BUG FIX (2026-12-02) — this reused one Date and called setDate(day + i)
+    // on it each loop. Once it rolled into the next month, the next
+    // setDate(32) jumped a whole month ahead, so a one-day weekly repeat
+    // near the end of a month (a Wednesday stop on Nov 25) never found its
+    // next day and fell back to the same date. Start from `from` every time.
     for (let i = 1; i <= 14; i++) {
+      const d = new Date(from);
       d.setDate(from.getDate() + i);
       if (wanted.has(d.getDay())) return d.toISOString().slice(0, 10);
     }
