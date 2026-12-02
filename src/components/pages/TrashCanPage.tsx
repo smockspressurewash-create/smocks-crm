@@ -7,7 +7,7 @@
 // (see lib/utils.ts's buildOptimizedRoute), and the public signup link.
 import React, { useState, useEffect } from "react";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
-import { fmt, uid, today, daysFromNow, buildOptimizedRoute, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch } from "../../lib/utils";
+import { fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
 import { jobTaxSplit, taxOf, tolerantJobWrite } from "../../lib/jobWrite";
 import type { Job, Customer, AppSettings } from "../../types";
@@ -29,6 +29,7 @@ import { geocodeAddresses } from "../../lib/geocode";
 import { useIsMobile } from "../../hooks/useIsMobile";
 import { AddPhoneInline, saveCustomerPhone } from "../ui/AddPhoneInline";
 import { showSendReport, okResult, failResult, skipResult, type SendResult } from "../../lib/sendReport";
+import { calendarCheckSoon } from "../../lib/calendarSync";
 
 const FREQ_OPTIONS = [
   { key: "one_time", label: "One-time" },
@@ -236,9 +237,15 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // time order, never by distance. Now: the job's location, else the
   // customer's, else the address is looked up once and saved on the
   // customer for next time.
-  const coordsForJobs = async (list: Job[]): Promise<{ coords: Record<string, { lat: number; lng: number }>; missing: number; error?: string }> => {
+  const coordsForJobs = async (list: Job[]): Promise<{ coords: Record<string, { lat: number; lng: number }>; missing: number; error?: string; far?: string[] }> => {
     const coords: Record<string, { lat: number; lng: number }> = {};
-    const addrOf = (j: any) => (j.address || cf(j.customerId)?.address || "").trim();
+    // OWNER REPORT ("the route is so off"): an address with no town/state
+    // could be placed in another state by the map lookup, and that spot was
+    // saved and reused. Add the business's own state when the address has no
+    // state or ZIP, and re-check any stop that lands far from the others.
+    const homeState = (/,\s*([A-Z]{2})\b/.exec(String((settings as any)?.routeStartAddress || (settings as any)?.companyAddress || "")) || [])[1] || "PA";
+    const withRegion = (a: string) => /\b\d{5}\b|,\s*[A-Z]{2}\b/.test(a) ? a : `${a}, ${homeState}`;
+    const addrOf = (j: any) => withRegion((j.address || cf(j.customerId)?.address || "").trim());
     const need: any[] = [];
     for (const j of list as any[]) {
       const c: any = cf(j.customerId);
@@ -267,7 +274,34 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
         for (const id of jobIds) (supabase as any).from("jobs").update(saved[id]).eq("id", id).then((r: any) => { if (r?.error) console.warn("[TrashCanPage] couldn't save map location:", r.error.message); });
       }
     }
-    return { coords, missing: list.length - Object.keys(coords).length, error };
+    // Far-away check: a stop more than 40 miles from the middle of the day's
+    // stops is almost always a wrong map location. Look it up again with the
+    // state added; if it's still far, leave it off the map and name it.
+    const far: string[] = [];
+    const pts = Object.values(coords);
+    if (pts.length >= 3) {
+      const med = (xs: number[]) => { const a = [...xs].sort((x, y) => x - y); return a[Math.floor(a.length / 2)]; };
+      const mid = { lat: med(pts.map(p => p.lat)), lng: med(pts.map(p => p.lng)) };
+      const tooFar = (p: { lat: number; lng: number }) => haversineMiles(mid.lat, mid.lng, p.lat, p.lng) > 40;
+      const suspects = (list as any[]).filter(j => coords[j.id] && tooFar(coords[j.id]));
+      if (suspects.length) {
+        const key = (settings as any)?.googleGeocodingKey || (settings as any)?.googleMapsKey || (settings as any)?.mapsKey || "";
+        const fresh = await geocodeAddresses(suspects.map(addrOf).map(a => a.includes(`, ${homeState}`) ? a : `${a}, ${homeState}`), key).catch(() => ({ found: {} as Record<string, any> }));
+        for (const j of suspects) {
+          const a = addrOf(j); const hit = (fresh as any).found[a.includes(`, ${homeState}`) ? a : `${a}, ${homeState}`];
+          if (hit && !tooFar(hit)) {
+            coords[j.id] = hit;
+            setJobs?.((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, ...hit } : x));
+            (supabase as any).from("jobs").update(hit).eq("id", j.id).then(() => {});
+          } else {
+            delete coords[j.id];
+            const c = cf(j.customerId);
+            far.push(c ? `${c.firstName} ${c.lastName}` : (j.address || "a stop"));
+          }
+        }
+      }
+    }
+    return { coords, missing: list.length - Object.keys(coords).length, error, far };
   };
   const hhmmToMin = (t?: string) => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ""); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
   const minToHhmm = (n: number) => `${String(Math.floor(n / 60) % 24).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
@@ -286,6 +320,17 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   const [routeDragIdx, setRouteDragIdx] = useState<number | null>(null);
   const [routeMapOpen, setRouteMapOpen] = useState(true);
   const routeLunch = { lunchMinutes: Number((settings as any)?.routeLunchMinutes) || 0, lunchEarliestMinutes: 240 };
+  // Locked stops (by customer, so a lock carries to every repeat visit).
+  const routeLocks: Record<string, boolean> = (settings as any)?.trashRouteLocks || {};
+  const isLocked = (jobId: string) => { const j = trashJobs.find(x => x.id === jobId); return !!(j && routeLocks[j.customerId]); };
+  const setLocks = (jobIds: string[], on: boolean) => {
+    const cids = jobIds.map(id => trashJobs.find(x => x.id === id)?.customerId).filter(Boolean) as string[];
+    setSettings?.((prev: any) => {
+      const next = { ...(prev?.trashRouteLocks || {}) };
+      for (const cid of cids) { if (on) next[cid] = true; else delete next[cid]; }
+      return { ...prev, trashRouteLocks: next };
+    });
+  };
   const moveRouteStop = (from: number, to: number) => {
     if (!route || from === to) return;
     const ids = route.filter((e: any) => e.kind === "job").map((e: any) => e.jobId);
@@ -313,15 +358,23 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // days (e.g. March) can now be optimized too, and the route says it isn't
   // saved until "Save this order" is tapped.
   const [routeSaved, setRouteSaved] = useState(true);
-  const buildRoute = async () => {
+  const buildRoute = async (mode: "optimize" | "saved" = "optimize") => {
     const dayStops = upcomingDays.find(d => d.date === routeDate)?.stops.map(s => s.job);
     const dayJobs = (dayStops || trashJobs.filter(j => j.scheduledDate === routeDate)).filter(j => j.status !== "cancelled" && j.status !== "completed");
     if (dayJobs.length === 0) { toast?.("No trash-can jobs scheduled that day", "yellow"); return; }
     setRouteBuilding(true);
-    const [{ coords, missing, error }, start] = await Promise.all([coordsForJobs(dayJobs), startCoords()]);
+    const [{ coords, missing, error, far }, start] = await Promise.all([coordsForJobs(dayJobs), startCoords()]);
     setRouteBuilding(false);
     const inputs = dayJobs.map(j => ({ id: j.id, ...(coords[j.id] || {}), scheduledTime: j.scheduledTime, estMinutes: ((j as any).cansCount || 1) * minutesPerCan }));
-    const entries = buildOptimizedRoute(inputs, { ...routeLunch, start });
+    // The saved order (by time) is the starting point for "saved" and for
+    // optimizing around locked stops.
+    const savedOrder = [...inputs].sort((a, b) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"));
+    const lockedHere = new Set(dayJobs.filter(j => routeLocks[j.customerId]).map(j => j.id));
+    const entries = mode === "saved"
+      ? buildOptimizedRoute(savedOrder, { ...routeLunch, start, keepOrder: true })
+      : lockedHere.size > 0
+        ? buildOptimizedRoute(orderWithLocks(savedOrder, lockedHere, start), { ...routeLunch, start, keepOrder: true })
+        : buildOptimizedRoute(inputs, { ...routeLunch, start });
     setRouteInputs(inputs);
     setRouteStartPt(start);
     setRouteMovedId(null);
@@ -331,9 +384,10 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     setRouteStart(times.length ? Math.min(...times) : 540);
     setRouteNote(missing ? `${missing} stop${missing !== 1 ? "s" : ""} couldn't be placed on the map${error ? " (" + error + ")" : ""} — they're at the end. Check the address on the customer.` : "");
     if (missing) toast?.(`${missing} address${missing !== 1 ? "es" : ""} couldn't be found on the map${error ? " — " + error : ""}`, "yellow");
+    if (far?.length) setRouteNote(`Map location looks wrong for ${far.join(", ")} (far from the other stops). Check the address on the customer; ${far.length === 1 ? "it's" : "they're"} kept in place, not routed.`);
     setRoute(entries);
-    setRouteSaved(false);
-    toast?.(`Route built — ${dayJobs.length} stop${dayJobs.length !== 1 ? "s" : ""}. Tap "Save this order" to keep it.`, "green");
+    setRouteSaved(mode === "saved");
+    toast?.(mode === "saved" ? "Showing the saved order — move or lock stops, then save" : lockedHere.size > 0 ? `Optimized around ${lockedHere.size} locked stop${lockedHere.size !== 1 ? "s" : ""}. Tap "Save this order" to keep it.` : `Route built — ${dayJobs.length} stop${dayJobs.length !== 1 ? "s" : ""}. Tap "Save this order" to keep it.`, "green");
   };
 
   // ── Saved, named Routes (persisted — distinct from the ad-hoc same-day
@@ -948,7 +1002,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                     </div>
                     <div className="flex gap-1.5 flex-wrap">
                       <GBtn variant="ghost" onClick={() => openSchedText("Text " + dayLabel(date) + " customers", stops.map(s => ({ job: s.job, date })))} className="!text-xs" data-sched-text-day><Send size={12} className="inline mr-1" />Text these customers</GBtn>
-                      {<GBtn onClick={buildRoute} disabled={routeBuilding} className="!text-xs"><RouteIcon size={12} className="inline mr-1" />{routeBuilding ? "Finding addresses…" : "Optimize this day"}</GBtn>}
+                      <GBtn variant="ghost" onClick={() => buildRoute("saved")} disabled={routeBuilding} className="!text-xs" data-route-edit><MapPin size={12} className="inline mr-1" />Edit order / map</GBtn>
+                      {<GBtn onClick={() => buildRoute("optimize")} disabled={routeBuilding} className="!text-xs" data-route-optimize><RouteIcon size={12} className="inline mr-1" />{routeBuilding ? "Finding addresses…" : "Optimize this day"}</GBtn>}
                     </div>
                   </div>
                   {projected && <div className="text-[10px] text-white/40">Repeat visits. Each customer's time is the same on every repeat, so an order saved here (or on the first visit) carries to all of them.</div>}
@@ -960,7 +1015,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
           <div className="space-y-1.5 pt-2 border-t border-white/10">
             {!routeSaved && <div className="text-[11px] text-yellow-300" data-route-unsaved>Not saved yet. Tap "Save this order" below to keep it for this day and every repeat.</div>}
             <div className="flex items-center justify-between gap-2">
-              <div className="text-[10px] text-white/40">Move a stop with the arrows or drag it{routeMapOpen ? ", or drag a pin on the map onto another stop" : ""}. Times update as you go.</div>
+              <div className="text-[10px] text-white/40">Move a stop with the arrows or drag it{routeMapOpen ? ", or drag a pin on the map onto another stop" : ""}. Times update as you go. 🔒 Lock a stop to keep it in its spot; "Optimize this day" then only moves the unlocked stops.</div>
               <button onClick={() => setRouteMapOpen(o => !o)} className="text-[11px] text-white/50 hover:text-white flex-shrink-0" data-route-map-toggle><MapPin size={11} className="inline mr-0.5" />{routeMapOpen ? "Hide map" : "Show map"}</button>
             </div>
             {routeMapOpen && (() => {
@@ -972,6 +1027,15 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
               return <React.Suspense fallback={<div className="h-72 md:h-96 rounded-xl border border-white/10 bg-black/40 flex items-center justify-center text-xs text-white/40">Loading map…</div>}>
                 <RouteMap stops={stopsForMap} start={routeStartPt} onMove={moveRouteStop} movedId={routeMovedId} />
               </React.Suspense>;
+            })()}
+            {(() => {
+              const ids = route.filter((e: any) => e.kind === "job").map((e: any) => e.jobId as string);
+              const lockedCount = ids.filter(isLocked).length;
+              return <div className="flex gap-1.5 flex-wrap" data-route-lock-bar>
+                <GBtn variant="ghost" className="!text-[11px] !py-1" onClick={() => { setLocks(ids, true); toast?.("Whole route locked 🔒 — save the order to keep these times", "green"); }} data-route-lock-all>🔒 Lock whole route</GBtn>
+                {lockedCount > 0 && <GBtn variant="ghost" className="!text-[11px] !py-1" onClick={() => setLocks(ids, false)} data-route-unlock-all>Unlock all ({lockedCount})</GBtn>}
+                {lockedCount > 0 && lockedCount < ids.length && <GBtn className="!text-[11px] !py-1" onClick={() => buildRoute("optimize")} data-route-reoptimize><RouteIcon size={11} className="inline mr-1" />Re-optimize unlocked stops</GBtn>}
+              </div>;
             })()}
             {(() => { const total = route.filter((e: any) => e.kind === "job").length; let n = -1; return route.map((entry: any, i: number) => { if (entry.kind === "job") n++; const k = n; return entry.kind === "lunch" ? (
               <div key={"lunch" + i} className="p-2 rounded-lg bg-yellow-950/20 border border-yellow-700/30 text-xs text-yellow-300 flex items-center gap-2"><Clock size={11} />Lunch break — {entry.durationMinutes} min</div>
@@ -989,6 +1053,9 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                   <button aria-label="Move earlier" disabled={k === 0} onClick={() => moveRouteStop(k, k - 1)} className="px-2 py-0.5 leading-none text-white/50 hover:text-white disabled:opacity-20" data-route-up>▲</button>
                   <button aria-label="Move later" disabled={k === total - 1} onClick={() => moveRouteStop(k, k + 1)} className="px-2 py-0.5 leading-none text-white/50 hover:text-white disabled:opacity-20" data-route-down>▼</button>
                 </span>
+                <button aria-label={isLocked(entry.jobId) ? "Unlock this stop" : "Lock this stop in place"} title={isLocked(entry.jobId) ? "Locked in this spot — tap to unlock" : "Tap to lock this stop in its spot"}
+                  onClick={() => setLocks([entry.jobId], !isLocked(entry.jobId))} data-route-lock={entry.jobId}
+                  className={"flex-shrink-0 text-sm leading-none px-1 " + (isLocked(entry.jobId) ? "" : "opacity-30 hover:opacity-70")}>{isLocked(entry.jobId) ? "🔒" : "🔓"}</button>
                 <span className="w-5 h-5 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center flex-shrink-0">{k + 1}</span>
                 <span className="flex-1 min-w-0">
                   <span className="flex items-center gap-2 min-w-0"><span className="text-white/70 shrink-0">{clock(routeStart + (entry.startMinutes || 0))}</span><span className="truncate">{c ? `${c.firstName} ${c.lastName}` : "Customer"}</span></span>
@@ -1008,6 +1075,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                 if (await patchJobs([e.jobId], { scheduledTime: t })) saved++;
               }
               setSavingRouteTimes(false);
+              calendarCheckSoon();
               if (saved === stops.length) setRouteSaved(true);
               toast?.(saved === stops.length ? `Saved ${saved} stop time${saved !== 1 ? "s" : ""} for this day and every repeat — Google Calendar updates in a few seconds ✓` : `Saved ${saved} of ${stops.length} stop times`, saved === stops.length ? "green" : "yellow");
             }}><Clock size={11} className="inline mr-1" />{savingRouteTimes ? "Saving…" : routeSaved ? "Saved ✓ (this day and every repeat)" : "Save this order (this day and every repeat)"}</GBtn>

@@ -315,20 +315,38 @@ export const normalizePhoneDigits = (p: string | null | undefined): string => {
 // the owner job view), and the job notes." linkLabel/linkUrl let the caller
 // decide which of those two links applies — see JobsPage.tsx/JobDetailModal
 // for how that's picked based on job.crew.
+// Owner request: the Google Calendar event should carry everything needed
+// on the road: name, phone, address, what the job is (cans for trash can
+// stops), price, repeat, gate code, dog, and the job's and customer's notes.
 export const buildJobCalendarDescription = (
-  job: { id: string; notes?: string; address?: string },
-  customer: { firstName?: string; lastName?: string; phone?: string } | null | undefined,
+  job: { id: string; notes?: string; address?: string; [k: string]: any },
+  customer: { firstName?: string; lastName?: string; phone?: string; [k: string]: any } | null | undefined,
   linkUrl: string,
   linkLabel: string = "View job in CrewBoss"
 ): string => {
+  const j: any = job || {};
+  const c: any = customer || null;
   const lines: string[] = [];
-  if (customer) {
-    const name = `${customer.firstName || ""} ${customer.lastName || ""}`.trim();
+  if (c) {
+    const name = `${c.firstName || ""} ${c.lastName || ""}`.trim();
     if (name) lines.push(`Client: ${name}`);
-    if (customer.phone) lines.push(`Phone: ${customer.phone}`);
+    if (c.phone) lines.push(`Phone: ${c.phone}`);
   }
-  if (job.address) lines.push(`Address: ${job.address}`);
-  if (job.notes) lines.push("", job.notes);
+  if (j.address) lines.push(`Address: ${j.address}`);
+  if (j.serviceCategory === "trash_can") {
+    const cans = Number(j.cansCount) || 1;
+    lines.push(`Service: Trash can cleaning, ${cans} can${cans !== 1 ? "s" : ""}`);
+  } else {
+    const svc = j.serviceType || j.service || j.title || (Array.isArray(j.services) ? j.services.map((x: any) => x?.name || x).filter(Boolean).join(", ") : "");
+    if (svc) lines.push(`Service: ${svc}`);
+  }
+  const amount = Number(j.amount);
+  if (Number.isFinite(amount) && amount > 0) lines.push(`Price: $${amount.toFixed(2)}`);
+  if (j.isRecurring) lines.push(`Repeats: ${describeRecurringSchedule(j)}`);
+  if (c?.gateCode) lines.push(`Gate code: ${c.gateCode}`);
+  if (c?.hasDog) lines.push(`Dog on property${c.dogName ? `: ${c.dogName}` : ""}`);
+  if (j.notes) lines.push("", `Job notes: ${j.notes}`);
+  if (c?.notes) lines.push("", `Customer notes: ${c.notes}`);
   lines.push("", `${linkLabel}: ${linkUrl}`);
   return lines.join("\n");
 };
@@ -1651,6 +1669,37 @@ export function buildOptimizedRoute(
     .sort((a, b) => (a.scheduledTime || "23:59").localeCompare(b.scheduledTime || "23:59"));
   const ordered = orderStopsShortest(withCoords as Array<{ lat: number; lng: number } & (typeof jobs)[number]>, opts.start || null);
   return routeTimes([...ordered, ...withoutCoords], opts);
+}
+
+// OWNER REQUEST (2026-12-02): lock some stops in place (e.g. stops 1, 2
+// and 5) and optimize the rest around them. Locked stops keep their exact
+// position; the other stops are put in the shortest order into the open
+// positions, then pairs of open positions are swapped while that shortens
+// the drive. Stops without a map location keep their place.
+export function orderWithLocks<T extends { id: string; lat?: number; lng?: number }>(current: T[], locked: Set<string>, start: { lat: number; lng: number } | null): T[] {
+  const has = (x: T) => typeof x.lat === "number" && typeof x.lng === "number";
+  const isFixed = (x: T) => locked.has(x.id) || !has(x);
+  const free = current.filter(x => !isFixed(x)) as Array<T & { lat: number; lng: number }>;
+  if (free.length <= 1) return [...current];
+  const shortest = orderStopsShortest(free, start);
+  const out = current.map(x => (isFixed(x) ? x : (shortest.shift() as T)));
+  const pathLen = (path: T[]) => {
+    let sum = 0; let prev: { lat: number; lng: number } | null = start;
+    for (const x of path) { if (!has(x)) continue; if (prev) sum += haversineMiles(prev.lat, prev.lng, x.lat!, x.lng!); prev = { lat: x.lat!, lng: x.lng! }; }
+    return sum;
+  };
+  const openIdx = out.map((x, i) => (isFixed(x) ? -1 : i)).filter(i => i >= 0);
+  let best = out, bestLen = pathLen(out), improved = true, guard = 0;
+  while (improved && guard++ < 100) {
+    improved = false;
+    for (let a = 0; a < openIdx.length; a++) for (let b = a + 1; b < openIdx.length; b++) {
+      const cand = [...best];
+      [cand[openIdx[a]], cand[openIdx[b]]] = [cand[openIdx[b]], cand[openIdx[a]]];
+      const len = pathLen(cand);
+      if (len < bestLen - 1e-9) { best = cand; bestLen = len; improved = true; }
+    }
+  }
+  return best;
 }
 
 function routeTimes(

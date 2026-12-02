@@ -84,6 +84,49 @@ const PASSES: Pass[] = [
   { kind: "trash_eve_text", on: s => s.trashDayBeforeText !== false, fromHour: 17, toHour: 21, daysAhead: 1, template: s => String(s.trashDayBeforeTextMessage || DEFAULT_TRASH_EVE_MESSAGE) },
 ];
 
+// Catch-up for repeating trash can stops (owner report: optimized days
+// "unoptimized themselves", and today's stops were missing from the home
+// page). A repeating stop's row keeps the date of its last booked visit until
+// someone finishes it. If a visit was missed, or the next visit was booked on
+// the wrong date (the month-end bug fixed 2026-12-02), the row sits in the
+// past: the Trash Cans page still shows it as a projected repeat, but the home
+// page, crew app and Google Calendar (which go by the row's own date) don't.
+// Once a day this moves each such row to its next visit on or after today,
+// keeping its time (the saved route order) and noting the move on the job.
+export async function rollForwardTrashStops(authHeaders: Record<string, string>, budgetMs = 8000): Promise<{ moved: number }> {
+  const deadline = Date.now() + budgetMs;
+  const out = { moved: 0 };
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=eq.scheduled&isRecurring=is.true&select=*&limit=5000`, { headers: authHeaders }).catch(() => null);
+  const rows: any[] = res?.ok ? await res.json().catch(() => []) : [];
+  if (!Array.isArray(rows) || rows.length === 0) return out;
+  const tzByOwner = new Map<string, string>();
+  for (const j of rows) {
+    if (Date.now() > deadline) break;
+    if (!j?.owner_id || !j.scheduledDate || j.dayAssignmentConfirmed === false) continue;
+    if (!tzByOwner.has(j.owner_id)) {
+      const sRes = await fetch(`${SUPABASE_URL}/rest/v1/app_settings?owner_id=eq.${encodeURIComponent(j.owner_id)}&select=data&limit=1`, { headers: authHeaders }).catch(() => null);
+      const sRows = sRes?.ok ? await sRes.json().catch(() => []) : [];
+      tzByOwner.set(j.owner_id, (Array.isArray(sRows) && sRows[0]?.data?.timeZone) || "America/New_York");
+    }
+    let today: string;
+    try { today = localParts(tzByOwner.get(j.owner_id)!).day; } catch { today = localParts("America/New_York").day; }
+    const from = String(j.scheduledDate).slice(0, 10);
+    if (from >= today) continue;
+    let d = from;
+    for (let i = 0; i < 400 && d < today; i++) { const n = nextRepeatDate(j, d); if (n <= d) { d = ""; break; } d = n; }
+    if (!d || d < today) continue;
+    const note = { id: crypto.randomUUID(), type: "note", date: today, note: `Repeat visit moved from ${from} to ${d} (the ${from} visit wasn't marked done)` };
+    const patch = { scheduledDate: d, commLog: [...(Array.isArray(j.commLog) ? j.commLog : []), note] };
+    // Only if nobody changed it meanwhile (same date, still scheduled).
+    const up = await fetch(`${SUPABASE_URL}/rest/v1/jobs?id=eq.${encodeURIComponent(j.id)}&scheduledDate=eq.${encodeURIComponent(from)}&status=eq.scheduled`, {
+      method: "PATCH", headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "return=representation" }, body: JSON.stringify(patch),
+    }).catch(() => null);
+    const changed = up?.ok ? await up.json().catch(() => []) : [];
+    if (Array.isArray(changed) && changed.length > 0) out.moved++;
+  }
+  return out;
+}
+
 export async function runTrashDayTexts(
   authHeaders: Record<string, string>,
   serviceRoleKey: string,

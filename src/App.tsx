@@ -22,7 +22,7 @@ import { supabase, clearLocalAuthSession, isPublicCustomerHash } from "./lib/sup
 import { IS_PREVIEW, LIVE_COCKPIT_URL } from "./lib/preview";
 import { saveCustomersTolerant } from "./lib/customerImport";
 import { fetchAllRows, deleteByIds } from "./lib/dbBulk";
-import { rememberJobEvents, removeJobsFromGoogle, ensureJobsOnGoogle } from "./lib/calendarSync";
+import { rememberJobEvents, removeJobsFromGoogle, ensureJobsOnGoogle, reconcileGoogleCalendar } from "./lib/calendarSync";
 import { getPlanLimits, hasPlanFeature, FEATURE_MIN_TIER_LABEL, PLAN_TIER_LABEL, type PlatformSubscription } from "./lib/planLimits";
 import { GBtn } from "./components/ui/GBtn";
 import { SafePage } from "./components/ui/ErrorBoundary";
@@ -1485,7 +1485,15 @@ export function App() {
         jobs: jobsRef.current, customers: customersForCalRef.current, employees: employeesForCalRef.current, settings: settingsRef.current,
         onLinked: (jobId, eventId) => setJobs((prev: any[]) => prev.map((j: any) => j.id === jobId ? { ...j, googleEventId: eventId } : j)),
       }).then(n => { if (n) console.log("[calendarSync] added", n, "job(s) to Google Calendar"); })
-        .catch((e: any) => console.warn("[calendarSync] sync failed:", e?.message || e));
+        .catch((e: any) => console.warn("[calendarSync] sync failed:", e?.message || e))
+        // Then fix times, details and old/duplicate events (at most every
+        // 5 minutes, or right after a route order is saved).
+        .then(() => reconcileGoogleCalendar({
+          jobs: jobsRef.current, customers: customersForCalRef.current, employees: employeesForCalRef.current, settings: settingsRef.current,
+          onLinked: (jobId, eventId) => setJobs((prev: any[]) => prev.map((j: any) => j.id === jobId ? { ...j, googleEventId: eventId } : j)),
+        }))
+        .then(r => { if (r && (r.deleted || r.updated || r.linked)) console.log("[calendarSync] calendar check:", r); })
+        .catch(() => {});
     }, 4000);
   }, [jobs, hasCrmSession, crmUserId, crmRole, settings?.googleConnected]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => { if (calendarSyncTimerRef.current) window.clearTimeout(calendarSyncTimerRef.current); calendarSyncTimerRef.current = null; }, []);

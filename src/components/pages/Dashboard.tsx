@@ -58,7 +58,7 @@ const DASH_POST_DEFAULTS = [
   { id: "post4", label: "Take after photos", done: false },
 ];
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
-import { sendAutoOnMyWay, pickNextStop } from "../../lib/onMyWay";
+import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
 import { twilioSend, sendOwnerGmailOnly, logOutboundSmsToInbox, emailShell } from "../../lib/messaging";
 import { showSendReport, okResult, failResult } from "../../lib/sendReport";
 
@@ -789,7 +789,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     if (candidates.length === 0) return null;
     const inProgress = candidates.find((j: any) => j.status === "in_progress" || j.clockInAt);
     if (inProgress) return inProgress;
-    return [...candidates].sort((a: any, b: any) => (a.scheduledTime || "").localeCompare(b.scheduledTime || ""))[0];
+    return [...candidates].sort((a: any, b: any) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"))[0];
   })();
   const ownerActiveCustomer = ownerActiveJob ? customers.find((c: any) => c.id === ownerActiveJob.customerId) : null;
   const ownerActiveJobProg = ownerActiveJob ? checklistProgress(ownerActiveJob) : null;
@@ -823,6 +823,39 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // "Done, next stop": finish this stop and, for a repeating job, book its
   // next visit (same as completing it on the Jobs page or the crew portal),
   // so the next stop becomes the active one.
+  // OWNER REQUEST (2026-12-02): text the customer and report a problem
+  // straight from the home page, without opening the job.
+  const [ownerTextOpen, setOwnerTextOpen] = useState(false);
+  const [ownerTextBody, setOwnerTextBody] = useState("");
+  const [ownerTextSending, setOwnerTextSending] = useState(false);
+  const ownerSendCustomText = async () => {
+    const c: any = ownerActiveCustomer;
+    const body = ownerTextBody.trim();
+    if (!ownerActiveJob || !c?.phone || !body) { toast?.(!c?.phone ? "No phone number on file for this customer" : "Type a message first", "yellow"); return; }
+    if (c.smsOptOut) { toast?.(`${c.firstName || "This customer"} replied STOP, so texts can't be sent`, "yellow"); return; }
+    setOwnerTextSending(true);
+    try {
+      await withTimeout(twilioSend(settings as any, c.phone, body), 15000, "Customer text");
+      logOutboundSmsToInbox({ contactName: `${c.firstName} ${c.lastName}`, contactPhone: c.phone, customerId: c.id, body }).catch(() => {});
+      ownerUpdateJob(ownerActiveJob.id, { commLog: [...(ownerActiveJob.commLog || []), { id: uid(), type: "sms", date: localDateStr(), note: `Texted customer: ${body}` }] });
+      toast?.(`Text sent to ${c.firstName || "customer"} ✓`, "green");
+      setOwnerTextOpen(false); setOwnerTextBody("");
+    } catch (e: any) {
+      toast?.(`Text didn't send — ${e?.message || "unknown error"}`, "red");
+    } finally { setOwnerTextSending(false); }
+  };
+  const [ownerProblemOpen, setOwnerProblemOpen] = useState(false);
+  const [ownerProblemText, setOwnerProblemText] = useState("");
+  const ownerReportProblem = async () => {
+    const j: any = ownerActiveJob;
+    const text = ownerProblemText.trim();
+    if (!j || !text) { toast?.("Describe the problem first", "yellow"); return; }
+    const tags = Array.from(new Set([...(j.tags || []), "Problem"]));
+    const r = await ownerUpdateJob(j.id, { tags, commLog: [...(j.commLog || []), { id: uid(), type: "note", date: localDateStr(), note: `⚠️ Problem reported: ${text}` }] });
+    if (r?.error) return; // ownerUpdateJob already said why
+    toast?.("Problem saved on the job ✓ — it shows in the job's activity and has a Problem tag", "green");
+    setOwnerProblemOpen(false); setOwnerProblemText("");
+  };
   const [ownerFinishing, setOwnerFinishing] = useState(false);
   const ownerFinishStop = async () => {
     const j: any = ownerActiveJob;
@@ -875,8 +908,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   const ownerSendOtw = async () => {
     if (!ownerActiveJob) return;
     if (!ownerActiveCustomer?.phone && !ownerActiveCustomer?.email) { toast?.("No phone or email on file for this customer — failed", "red"); return; }
+    if (!confirmSecondOtw(ownerActiveJob, ownerActiveCustomer.firstName)) return;
     setOwnerSendingOtw(true);
-    const msg = `Hi ${ownerActiveCustomer.firstName || "there"}, your Crew Boss technician is on the way!`;
+    const msg = `Hi ${ownerActiveCustomer.firstName || "there"}, ${(settings as any)?.companyName || "your crew"} is on the way!`;
     try {
       if (ownerActiveCustomer.phone) {
         try {
@@ -1421,7 +1455,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
                     <button key={j.id} onClick={() => setOwnerDetailId(j.id)} className={"w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] text-left " + (current ? "bg-green-950/30 border border-green-700/40" : "border border-transparent hover:bg-white/5") + (done ? " opacity-50" : "")}>
                       {done ? <CheckCircle size={12} className="text-green-400 flex-shrink-0" /> : <span className={"w-3 text-center flex-shrink-0 " + (current ? "text-green-300" : "text-white/40")}>{i + 1}</span>}
                       <span className="w-14 flex-shrink-0 text-white/50">{clock12(j.scheduledTime)}</span>
-                      <span className="flex-1 truncate">{c ? `${c.firstName} ${c.lastName}` : j.address}</span>
+                      <span className="flex-1 truncate">{j.serviceCategory === "trash_can" ? "🗑 " : "🧽 "}{c ? `${c.firstName} ${c.lastName}` : j.address}</span>
                       {current && <span className="text-[9px] text-green-300 flex-shrink-0">{j.arrivedAt ? "Here" : "Next"}</span>}
                     </button>
                   );
@@ -1429,10 +1463,29 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               </div>
             </div>
           )}
+          {ownerStopsDone > 0 && !ownerActiveJob.arrivedAt && (
+            <div className="text-[10px] uppercase tracking-wide text-green-300 mb-1" data-next-up>Next up · stop {ownerDayStops.findIndex((x: any) => x.id === ownerActiveJob.id) + 1} of {ownerDayStops.length}</div>
+          )}
+          {!ownerActiveJob.arrivedAt && ownerActiveJob.address && (
+            <a href={directionsUrl(ownerActiveJob.address)} target="_blank" rel="noopener noreferrer" data-maps-next className="mb-2 w-full inline-flex items-center justify-center gap-2 px-3 py-3 rounded-xl text-sm font-semibold bg-green-600 hover:bg-green-500 text-white transition"><Navigation size={15} />Open directions in Google Maps</a>
+          )}
           <button onClick={() => setOwnerDetailId(ownerActiveJob.id)} className="w-full text-left mb-3 p-2.5 rounded-xl border border-white/10 bg-black/30 hover:border-green-600/40 transition">
             {ownerActiveJob.scheduledTime && !ownerActiveJob.arrivedAt && <div className="text-[10px] text-green-300 mb-0.5">Be there by {clock12(ownerActiveJob.scheduledTime)}</div>}
             <div className="text-sm font-medium truncate">{ownerActiveCustomer ? `${ownerActiveCustomer.firstName} ${ownerActiveCustomer.lastName}` : "Customer"}</div>
             <div className="text-[11px] text-white/40 flex items-center gap-1 truncate"><MapPin size={10} />{ownerActiveJob.address}</div>
+            {/* Everything needed at the door (owner request). */}
+            <div className="mt-1.5 space-y-0.5 text-[11px]" data-job-details>
+              <div className="text-white/70">{(ownerActiveJob as any).serviceCategory === "trash_can"
+                ? `🗑 Trash can cleaning · ${Number((ownerActiveJob as any).cansCount) || 1} can${(Number((ownerActiveJob as any).cansCount) || 1) !== 1 ? "s" : ""}`
+                : ((ownerActiveJob as any).serviceType || (ownerActiveJob as any).title || "Cleaning job")}
+                {Number(ownerActiveJob.amount) > 0 ? ` · ${fmt(Number(ownerActiveJob.amount))}` : ""}</div>
+              {ownerActiveCustomer?.phone && <div className="text-white/50">📞 {ownerActiveCustomer.phone}</div>}
+              {(ownerActiveCustomer as any)?.gateCode && <div className="text-yellow-200/80">Gate code: {(ownerActiveCustomer as any).gateCode}</div>}
+              {(ownerActiveCustomer as any)?.hasDog && <div className="text-yellow-200/80">Dog on property{(ownerActiveCustomer as any).dogName ? `: ${(ownerActiveCustomer as any).dogName}` : ""}</div>}
+              {ownerActiveJob.notes && <div className="text-white/60 whitespace-pre-wrap"><span className="text-white/40">Job notes:</span> {ownerActiveJob.notes}</div>}
+              {(ownerActiveCustomer as any)?.notes && <div className="text-white/60 whitespace-pre-wrap"><span className="text-white/40">Customer notes:</span> {(ownerActiveCustomer as any).notes}</div>}
+              {(ownerActiveJob.tags || []).includes("Problem") && <div className="text-red-300">⚠️ A problem was reported on this job</div>}
+            </div>
             {ownerActiveJobProg && (
               <div className="mt-2">
                 <div className="flex items-center justify-between text-[10px] text-white/40 mb-1"><span>Checklist</span><span>{ownerActiveJobProg.done}/{ownerActiveJobProg.total}</span></div>
@@ -1441,14 +1494,11 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
             )}
           </button>
           <div className="flex gap-2 flex-wrap">
-            {!ownerActiveJob.arrivedAt && ownerActiveJob.address && (
-              <a href={directionsUrl(ownerActiveJob.address)} target="_blank" rel="noopener noreferrer" className="flex-1 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-xs font-medium border border-white/15 bg-white/5 hover:bg-white/10 transition"><Navigation size={12} />Directions</a>
-            )}
             {!ownerActiveJob.arrivedAt && (
-              <GBtn onClick={ownerMarkArrived} className="flex-1 !justify-center !text-xs"><MapPin size={12} className="inline mr-1" />I'm Here</GBtn>
+              <GBtn onClick={ownerMarkArrived} className="flex-1 !justify-center !text-xs" data-start-job><Play size={12} className="inline mr-1" />Start job (I'm here)</GBtn>
             )}
             {ownerActiveJob.arrivedAt && (
-              <GBtn onClick={ownerFinishStop} disabled={ownerFinishing} className="flex-1 !justify-center !text-xs"><CheckCircle size={12} className="inline mr-1" />{ownerFinishing ? "Saving…" : ownerDayStops.filter((x: any) => x.status !== "completed").length > 1 ? "Done, next stop" : "Done for today"}</GBtn>
+              <GBtn onClick={ownerFinishStop} disabled={ownerFinishing} className="flex-1 !justify-center !text-xs" data-finish-job><CheckCircle size={12} className="inline mr-1" />{ownerFinishing ? "Saving…" : ownerDayStops.filter((x: any) => x.status !== "completed").length > 1 ? "Finish job — next stop" : "Finish job — done for today"}</GBtn>
             )}
             {/* A per-job timer left running from before can still be stopped. */}
             {ownerActiveJob.clockInAt && (
@@ -1463,6 +1513,23 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
             <GBtn variant="ghost" disabled={ownerSendingOtw} onClick={ownerSendOtw} className="flex-1 !justify-center !text-xs">{ownerSendingOtw ? "Sending…" : "On My Way"}</GBtn>
             <GBtn variant="ghost" disabled={ownerSendingLate} onClick={() => ownerSendRunningLate(15)} className="flex-1 !justify-center !text-xs">{ownerSendingLate ? "Sending…" : "Running Late (+15m)"}</GBtn>
           </div>
+          <div className="flex gap-2 flex-wrap mt-2">
+            <GBtn variant="ghost" onClick={() => { setOwnerTextOpen(v => !v); setOwnerProblemOpen(false); if (!ownerTextBody) setOwnerTextBody(`Hi ${ownerActiveCustomer?.firstName || "there"}, `); }} className="flex-1 !justify-center !text-xs" data-text-customer><MessageSquare size={12} className="inline mr-1" />Text customer</GBtn>
+            {ownerActiveCustomer?.phone && <a href={`tel:${String(ownerActiveCustomer.phone).replace(/[^\d+]/g, "")}`} className="flex-1 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-xs font-medium border border-white/15 bg-white/5 hover:bg-white/10 transition"><Phone size={12} />Call</a>}
+            <GBtn variant="ghost" onClick={() => { setOwnerProblemOpen(v => !v); setOwnerTextOpen(false); }} className="flex-1 !justify-center !text-xs" data-report-problem><AlertTriangle size={12} className="inline mr-1" />Report a problem</GBtn>
+          </div>
+          {ownerTextOpen && (
+            <div className="mt-2 space-y-2" data-text-box>
+              <textarea value={ownerTextBody} onChange={e => setOwnerTextBody(e.target.value)} rows={3} className="w-full rounded-xl bg-black/40 border border-white/15 p-2 text-xs text-white" placeholder="Message to the customer" />
+              <GBtn onClick={ownerSendCustomText} disabled={ownerTextSending} className="w-full !justify-center !text-xs"><Send size={12} className="inline mr-1" />{ownerTextSending ? "Sending…" : `Send text to ${ownerActiveCustomer?.firstName || "customer"}`}</GBtn>
+            </div>
+          )}
+          {ownerProblemOpen && (
+            <div className="mt-2 space-y-2" data-problem-box>
+              <textarea value={ownerProblemText} onChange={e => setOwnerProblemText(e.target.value)} rows={3} className="w-full rounded-xl bg-black/40 border border-white/15 p-2 text-xs text-white" placeholder="What's wrong? (cans not out, gate locked, damage, etc.)" />
+              <GBtn variant="danger" onClick={ownerReportProblem} className="w-full !justify-center !text-xs"><AlertTriangle size={12} className="inline mr-1" />Save problem on this job</GBtn>
+            </div>
+          )}
         </Glass>
       )}
 

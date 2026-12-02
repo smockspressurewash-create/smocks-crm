@@ -18,7 +18,7 @@
 // - ensureJobsOnGoogle() also removes the event of a cancelled job ("Take
 //   off schedule" on Trash Cans left it there) and moves the event when a
 //   job's date or time changes on a screen that didn't move it itself.
-import { createGCalEvent, deleteGCalEvent, updateGCalEvent } from "./googleApi";
+import { createGCalEvent, deleteGCalEvent, updateGCalEvent, listGCalEventsRange } from "./googleApi";
 import { getFreshOwnerGoogleToken } from "./messaging";
 import { buildJobCalendarDescription } from "./utils";
 import { supabase } from "./supabase";
@@ -169,14 +169,10 @@ export async function ensureJobsOnGoogle(opts: { jobs: any[]; customers: any[]; 
       const { data: claimed, error: claimErr } = await claim.select("id");
       if (claimErr || !Array.isArray(claimed) || claimed.length === 0) continue; // another tab has it, or the row changed
       const c = customers.find((x: any) => x.id === j.customerId);
-      const crewIsEmployee = (j.crew || []).some((id: string) => employees.find((e: any) => e.id === id)?.role !== "owner");
-      const base = `${window.location.origin}${window.location.pathname}`;
-      const description = crewIsEmployee
-        ? buildJobCalendarDescription(j, c, `${base}#/portal?job=${encodeURIComponent(j.id)}`, "View job in Crew Portal")
-        : buildJobCalendarDescription(j, c, `${base}#/jobs?open=${encodeURIComponent(j.id)}`);
+      const description = jobEventDescription(j, c, employees);
       let eventId = "";
       try {
-        eventId = await createGCalEvent(token, { title: jobEventTitle(j, c), ...eventTimes(j), location: j.address || "", description });
+        eventId = await createGCalEvent(token, { title: jobEventTitle(j, c), ...eventTimes(j), location: j.address || "", description, privateProps: { crmJobId: j.id } });
       } catch (e: any) {
         failedAt.set(j.id, Date.now());
         console.warn("[calendarSync] event create failed for job", j.id, "—", e?.message || e);
@@ -198,4 +194,118 @@ export async function ensureJobsOnGoogle(opts: { jobs: any[]; customers: any[]; 
     }
   }
   return linked;
+}
+
+// The event description for a job (crew members get the Crew Portal link).
+export const jobEventDescription = (j: any, c: any, employees: any[]) => {
+  const crewIsEmployee = (j.crew || []).some((id: string) => employees.find((e: any) => e.id === id)?.role !== "owner");
+  const base = `${window.location.origin}${window.location.pathname}`;
+  return crewIsEmployee
+    ? buildJobCalendarDescription(j, c, `${base}#/portal?job=${encodeURIComponent(j.id)}`, "View job in Crew Portal")
+    : buildJobCalendarDescription(j, c, `${base}#/jobs?open=${encodeURIComponent(j.id)}`);
+};
+
+// Google may store a description with HTML links or different spacing; compare the words only.
+const plainText = (t?: string) => String(t || "").replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+
+// The CRM job an event belongs to: the id stamped on events this app made,
+// or, for older events, the job link in the description.
+export const eventJobId = (ev: any): string | null => {
+  const stamped = ev?.extendedProperties?.private?.crmJobId;
+  if (stamped) return String(stamped);
+  const m = /#\/(?:jobs\?open=|portal\?job=)([^\s&"<]+)/.exec(String(ev?.description || ""));
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+};
+
+// OWNER REPORT (2026-12-02): after re-optimizing a route, Google Calendar
+// still showed old times, old and duplicate events, and too little to go on.
+// Every few minutes this compares the CRM's events on the owner's calendar
+// (today through the next 4 months) with the jobs themselves:
+// - the event of a deleted or cancelled job, an extra copy of a job's event,
+//   or a future event of a job already finished is deleted;
+// - an event at the wrong time, or with an out-of-date title, address or
+//   details (name, phone, cans, price, repeat, gate code, notes), is fixed;
+// - an event the job lost track of is linked back to it.
+// A job missing from this tab is looked up in the database before its event
+// is deleted, so a job just made on another device keeps its event.
+let lastReconcileAt = 0;
+let reconciling = false;
+// Run the next calendar check right away (e.g. after a route order is saved).
+export const calendarCheckSoon = () => { lastReconcileAt = 0; };
+export async function reconcileGoogleCalendar(opts: { jobs: any[]; customers: any[]; employees: any[]; settings: any; minGapMs?: number; onLinked?: (jobId: string, eventId: string) => void }): Promise<{ deleted: number; updated: number; linked: number } | null> {
+  const { jobs, customers, employees, settings } = opts;
+  if (!syncOn(settings) || reconciling || jobs.length === 0) return null;
+  if (Date.now() - lastReconcileAt < (opts.minGapMs ?? 5 * 60 * 1000)) return null;
+  reconciling = true;
+  lastReconcileAt = Date.now();
+  const out = { deleted: 0, updated: 0, linked: 0 };
+  try {
+    const token = await getFreshOwnerGoogleToken(settings).catch(() => null);
+    if (!token) return null;
+    const today = localToday();
+    const timeMin = new Date(today + "T00:00:00").toISOString();
+    const timeMax = new Date(Date.now() + 120 * 86400000).toISOString();
+    const events = (await listGCalEventsRange(token, timeMin, timeMax)).filter(ev => ev.status !== "cancelled" && eventJobId(ev));
+    if (events.length === 0) return out;
+    const byId = new Map<string, any>(jobs.map((j: any) => [j.id, j]));
+    const missing = [...new Set(events.map(ev => eventJobId(ev)!).filter(id => !byId.has(id)))];
+    for (let i = 0; i < missing.length; i += 100) {
+      const { data, error } = await (supabase as any).from("jobs").select("*").in("id", missing.slice(i, i + 100));
+      if (error) return out; // can't tell deleted from not-loaded: change nothing this time
+      for (const r of data || []) byId.set(r.id, r);
+    }
+    let actions = 0;
+    const MAX_ACTIONS = 40;
+    for (const ev of events) {
+      if (actions >= MAX_ACTIONS) break;
+      const jobId = eventJobId(ev)!;
+      const j = byId.get(jobId);
+      const evDay = String(ev.start?.dateTime || ev.start?.date || "").slice(0, 10);
+      const own = !!j && j.googleEventId === ev.id;
+      if (j && String(j.googleEventId || "").startsWith(PENDING)) continue; // another tab is adding it right now
+      let drop = false;
+      if (!j) drop = true; // job deleted
+      else if (j.status === "cancelled") drop = true;
+      else if (j.status === "completed") drop = evDay > today; // finished early: clear the future slot
+      else if (isRealEventId(j.googleEventId) && !own) drop = true; // an old or duplicate copy
+      if (drop) {
+        actions++;
+        try {
+          await deleteGCalEvent(token, ev.id);
+          removedEvents.add(ev.id);
+          out.deleted++;
+          if (own) await (supabase as any).from("jobs").update({ googleEventId: null }).eq("id", j.id).eq("googleEventId", ev.id);
+        } catch (e: any) { console.warn("[calendarSync] couldn't delete old event:", e?.message || e); }
+        continue;
+      }
+      if (j.status === "completed" || j.dayAssignmentConfirmed === false || !j.scheduledDate) continue;
+      if (!j.googleEventId) {
+        // The job lost its event id: link this event back instead of making a second one.
+        const { data } = await (supabase as any).from("jobs").update({ googleEventId: ev.id }).eq("id", j.id).is("googleEventId", null).select("id");
+        if (!Array.isArray(data) || data.length === 0) continue;
+        knownEvents.set(j.id, ev.id);
+        opts.onLinked?.(j.id, ev.id);
+        out.linked++;
+      }
+      const c = customers.find((x: any) => x.id === j.customerId);
+      const want = { title: jobEventTitle(j, c), ...eventTimes(j), location: j.address || "", description: jobEventDescription(j, c, employees) };
+      const startOff = Math.abs(Date.parse(String(ev.start?.dateTime || "")) - Date.parse(want.start)) > 60000 || !ev.start?.dateTime;
+      const endOff = Math.abs(Date.parse(String(ev.end?.dateTime || "")) - Date.parse(want.end)) > 60000;
+      const textOff = (ev.summary || "") !== want.title || (ev.location || "") !== want.location || plainText(ev.description) !== plainText(want.description) || !ev.extendedProperties?.private?.crmJobId;
+      if (!startOff && !endOff && !textOff) { eventWhen.set(ev.id, whenOf(j)); continue; }
+      actions++;
+      try {
+        await updateGCalEvent(token, ev.id, { ...want, privateProps: { crmJobId: j.id } });
+        eventWhen.set(ev.id, whenOf(j));
+        out.updated++;
+      } catch (e: any) { console.warn("[calendarSync] couldn't update event:", e?.message || e); }
+    }
+    return out;
+  } catch (e: any) {
+    console.warn("[calendarSync] calendar check failed:", e?.message || e);
+    return null;
+  } finally {
+    reconciling = false;
+  }
 }

@@ -237,7 +237,7 @@ export const fetchCalendarEvents = async (token: string, calendarId = "primary")
 
 export const createGCalEvent = async (
   token: string,
-  event: { title: string; start: string; end: string; location?: string; description?: string },
+  event: { title: string; start: string; end: string; location?: string; description?: string; privateProps?: Record<string, string> },
   calendarId = "primary"
 ): Promise<string> => {
   const data = await gFetch(
@@ -251,6 +251,7 @@ export const createGCalEvent = async (
         description: event.description || "",
         start: { dateTime: event.start },
         end: { dateTime: event.end },
+        ...(event.privateProps ? { extendedProperties: { private: event.privateProps } } : {}),
       }),
     }
   ) as { id: string };
@@ -260,7 +261,7 @@ export const createGCalEvent = async (
 export const updateGCalEvent = async (
   token: string,
   eventId: string,
-  patch: Partial<{ title: string; start: string; end: string; location: string; description: string }>,
+  patch: Partial<{ title: string; start: string; end: string; location: string; description: string; privateProps: Record<string, string> }>,
   calendarId = "primary"
 ): Promise<void> => {
   const body: Record<string, unknown> = {};
@@ -269,11 +270,28 @@ export const updateGCalEvent = async (
   if (patch.description !== undefined) body.description = patch.description;
   if (patch.start) body.start = { dateTime: patch.start };
   if (patch.end) body.end = { dateTime: patch.end };
+  if (patch.privateProps) body.extendedProperties = { private: patch.privateProps };
   await gFetch(
     `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${eventId}`,
     token,
     { method: "PATCH", body: JSON.stringify(body) }
   );
+};
+
+// Every event between two times (all pages), with the raw fields the
+// CRM's calendar sync compares against its jobs.
+export interface GCalRawEvent { id: string; summary?: string; description?: string; location?: string; status?: string; start?: { dateTime?: string; date?: string }; end?: { dateTime?: string; date?: string }; extendedProperties?: { private?: Record<string, string> } }
+export const listGCalEventsRange = async (token: string, timeMin: string, timeMax: string, calendarId = "primary"): Promise<GCalRawEvent[]> => {
+  const out: GCalRawEvent[] = [];
+  let pageToken = "";
+  for (let i = 0; i < 20; i++) {
+    const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&maxResults=2500&fields=${encodeURIComponent("nextPageToken,items(id,summary,description,location,status,start,end,extendedProperties)")}${pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : ""}`;
+    const data = await gFetch(url, token) as { items?: GCalRawEvent[]; nextPageToken?: string };
+    out.push(...(data?.items || []));
+    if (!data?.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return out;
 };
 
 export const deleteGCalEvent = async (token: string, eventId: string, calendarId = "primary"): Promise<void> => {
