@@ -69,6 +69,21 @@ const localParts = (tz: string) => {
   return { day: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) };
 };
 
+// Day before (owner request: "later in the evening let people for tomorrow
+// know it's tomorrow"): between 5pm and 9pm, every customer with a stop
+// tomorrow gets one "your cleaning is tomorrow" text. Same rules as above;
+// claim kind "trash_eve_text". Off switch: app_settings trashDayBeforeText.
+export const DEFAULT_TRASH_EVE_MESSAGE = "Hi {first}! Just a reminder that your trash can cleaning with {company} is tomorrow ({weekday}). Please leave your cans out after pickup. Reply STOP to opt out.";
+
+const addDays = (day: string, n: number) => { const d = new Date(day + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return ymd(d); };
+const weekdayName = (day: string) => new Date(day + "T12:00:00Z").toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+
+type Pass = { kind: string; on: (s: any) => boolean; fromHour: number; toHour: number; daysAhead: number; template: (s: any) => string };
+const PASSES: Pass[] = [
+  { kind: "trash_day_text", on: s => s.trashDayOfText !== false, fromHour: 7, toHour: 18, daysAhead: 0, template: s => String(s.trashDayOfTextMessage || DEFAULT_TRASH_DAY_MESSAGE) },
+  { kind: "trash_eve_text", on: s => s.trashDayBeforeText !== false, fromHour: 17, toHour: 21, daysAhead: 1, template: s => String(s.trashDayBeforeTextMessage || DEFAULT_TRASH_EVE_MESSAGE) },
+];
+
 export async function runTrashDayTexts(
   authHeaders: Record<string, string>,
   serviceRoleKey: string,
@@ -88,52 +103,57 @@ export async function runTrashDayTexts(
     const sRes = await fetch(`${SUPABASE_URL}/rest/v1/app_settings?owner_id=eq.${encodeURIComponent(ownerId)}&select=data&limit=1`, { headers: authHeaders }).catch(() => null);
     const sRows = sRes?.ok ? await sRes.json().catch(() => []) : [];
     const settings = (Array.isArray(sRows) && sRows[0]?.data) || {};
-    if (settings.trashDayOfText === false) continue;
-    let tz = settings.timeZone || "America/New_York";
     let now: { day: string; hour: number };
-    try { now = localParts(tz); } catch { tz = "America/New_York"; now = localParts(tz); }
-    if (now.hour < 7 || now.hour >= 18) continue;
-    // A date the owner listed as a holiday has no cleanings.
-    if (Array.isArray(settings.trashCanHolidayDates) && settings.trashCanHolidayDates.includes(now.day)) continue;
-    const todays = ownerJobs.filter(j => trashStopOn(j, now.day));
-    if (todays.length === 0) continue;
-    out.owners++;
-    const twilio = await getTwilio(ownerId);
-    if (!twilio) { out.errors.push(`owner ${ownerId}: Twilio not set up`); continue; }
-    const custIds = [...new Set(todays.map(j => j.customerId).filter(Boolean))];
-    const cRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?owner_id=eq.${encodeURIComponent(ownerId)}&id=in.(${custIds.map(encodeURIComponent).join(",")})&select=id,firstName,lastName,phone,smsOptOut,isTestClient`, { headers: authHeaders }).catch(() => null);
-    const custs: any[] = cRes?.ok ? await cRes.json().catch(() => []) : [];
+    try { now = localParts(settings.timeZone || "America/New_York"); } catch { now = localParts("America/New_York"); }
+    const holidays: string[] = Array.isArray(settings.trashCanHolidayDates) ? settings.trashCanHolidayDates : [];
     const company = settings.companyName || "us";
-    const template = String(settings.trashDayOfTextMessage || DEFAULT_TRASH_DAY_MESSAGE);
-    const accountSid = await twilioAccountSid(twilio.sid, twilio.token);
-    const auth = `Basic ${btoa(`${twilio.sid}:${twilio.token}`)}`;
-    for (const c of custs) {
+    let countedOwner = false;
+    let twilio: Twilio | null | undefined;
+    for (const pass of PASSES) {
       if (Date.now() > deadline) break;
-      if (!c?.phone || c.smsOptOut || c.isTestClient) continue;
-      const claimId = `${c.id}@${now.day}`;
-      const claimRes = await fetch(`${SUPABASE_URL}/rest/v1/owner_records?on_conflict=owner_id,kind,id`, {
-        method: "POST",
-        headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "resolution=ignore-duplicates,return=representation" },
-        body: JSON.stringify({ owner_id: ownerId, kind: "trash_day_text", id: claimId, data: { customerId: c.id, date: now.day, status: "sending" } }),
-      }).catch(() => null);
-      const claimed = claimRes?.ok ? await claimRes.json().catch(() => []) : [];
-      if (!Array.isArray(claimed) || claimed.length === 0) continue; // already sent (or being sent) today
-      const body = template.replace(/\{first\}/g, c.firstName || "there").replace(/\{company\}/g, company);
-      const params = new URLSearchParams({ To: toE164(c.phone) || c.phone, From: twilio.from, Body: body });
-      const smsRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
-        method: "POST", headers: { Authorization: auth, "Content-Type": "application/x-www-form-urlencoded" }, body: params.toString(),
-      }).catch(() => null);
-      const recUrl = `${SUPABASE_URL}/rest/v1/owner_records?owner_id=eq.${encodeURIComponent(ownerId)}&kind=eq.trash_day_text&id=eq.${encodeURIComponent(claimId)}`;
-      if (smsRes?.ok) {
-        out.sent++;
-        await fetch(recUrl, { method: "PATCH", headers: { ...authHeaders, "Content-Type": "application/json" }, body: JSON.stringify({ data: { customerId: c.id, date: now.day, status: "sent", sentAt: new Date().toISOString() }, updated_at: new Date().toISOString() }) }).catch(() => {});
-        await logSmsToInbox(serviceRoleKey, { ownerId, phone: c.phone, name: `${c.firstName || ""} ${c.lastName || ""}`.trim(), customerId: c.id, body }).catch(() => {});
-      } else {
-        out.failed++;
-        const detail = smsRes ? await smsRes.text().catch(() => "") : "network";
-        out.errors.push(`${c.id}: Twilio ${smsRes?.status ?? "network"} ${detail.slice(0, 120)}`);
-        // Twilio refused this number for good (21211 invalid, 21610 replied STOP): keep the claim so it isn't retried every 10 minutes.
-        if (!/"code":\s*(21211|21610|21614)/.test(detail)) await fetch(recUrl, { method: "DELETE", headers: authHeaders }).catch(() => {});
+      if (!pass.on(settings) || now.hour < pass.fromHour || now.hour >= pass.toHour) continue;
+      const target = addDays(now.day, pass.daysAhead);
+      // A date the owner listed as a holiday has no cleanings.
+      if (holidays.includes(target)) continue;
+      const stops = ownerJobs.filter(j => trashStopOn(j, target));
+      if (stops.length === 0) continue;
+      if (!countedOwner) { out.owners++; countedOwner = true; }
+      if (twilio === undefined) twilio = await getTwilio(ownerId);
+      if (!twilio) { out.errors.push(`owner ${ownerId}: Twilio not set up`); break; }
+      const custIds = [...new Set(stops.map(j => j.customerId).filter(Boolean))];
+      const cRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?owner_id=eq.${encodeURIComponent(ownerId)}&id=in.(${custIds.map(encodeURIComponent).join(",")})&select=id,firstName,lastName,phone,smsOptOut,isTestClient`, { headers: authHeaders }).catch(() => null);
+      const custs: any[] = cRes?.ok ? await cRes.json().catch(() => []) : [];
+      const template = pass.template(settings);
+      const accountSid = await twilioAccountSid(twilio.sid, twilio.token);
+      const auth = `Basic ${btoa(`${twilio.sid}:${twilio.token}`)}`;
+      for (const c of custs) {
+        if (Date.now() > deadline) break;
+        if (!c?.phone || c.smsOptOut || c.isTestClient) continue;
+        const claimId = `${c.id}@${target}`;
+        const claimRes = await fetch(`${SUPABASE_URL}/rest/v1/owner_records?on_conflict=owner_id,kind,id`, {
+          method: "POST",
+          headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "resolution=ignore-duplicates,return=representation" },
+          body: JSON.stringify({ owner_id: ownerId, kind: pass.kind, id: claimId, data: { customerId: c.id, date: target, status: "sending" } }),
+        }).catch(() => null);
+        const claimed = claimRes?.ok ? await claimRes.json().catch(() => []) : [];
+        if (!Array.isArray(claimed) || claimed.length === 0) continue; // already sent (or being sent)
+        const body = template.replace(/\{first\}/g, c.firstName || "there").replace(/\{company\}/g, company).replace(/\{weekday\}/g, weekdayName(target));
+        const params = new URLSearchParams({ To: toE164(c.phone) || c.phone, From: twilio.from, Body: body });
+        const smsRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
+          method: "POST", headers: { Authorization: auth, "Content-Type": "application/x-www-form-urlencoded" }, body: params.toString(),
+        }).catch(() => null);
+        const recUrl = `${SUPABASE_URL}/rest/v1/owner_records?owner_id=eq.${encodeURIComponent(ownerId)}&kind=eq.${pass.kind}&id=eq.${encodeURIComponent(claimId)}`;
+        if (smsRes?.ok) {
+          out.sent++;
+          await fetch(recUrl, { method: "PATCH", headers: { ...authHeaders, "Content-Type": "application/json" }, body: JSON.stringify({ data: { customerId: c.id, date: target, status: "sent", sentAt: new Date().toISOString() }, updated_at: new Date().toISOString() }) }).catch(() => {});
+          await logSmsToInbox(serviceRoleKey, { ownerId, phone: c.phone, name: `${c.firstName || ""} ${c.lastName || ""}`.trim(), customerId: c.id, body }).catch(() => {});
+        } else {
+          out.failed++;
+          const detail = smsRes ? await smsRes.text().catch(() => "") : "network";
+          out.errors.push(`${c.id}: Twilio ${smsRes?.status ?? "network"} ${detail.slice(0, 120)}`);
+          // Twilio refused this number for good (21211 invalid, 21610 replied STOP): keep the claim so it isn't retried every 10 minutes.
+          if (!/"code":\s*(21211|21610|21614)/.test(detail)) await fetch(recUrl, { method: "DELETE", headers: authHeaders }).catch(() => {});
+        }
       }
     }
   }

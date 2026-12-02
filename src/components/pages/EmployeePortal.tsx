@@ -31,6 +31,7 @@ import { sendPushNotification } from "../../lib/push";
 import { SopModal } from "../ui/SopModal";
 import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethods } from "../../lib/stripe";
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
+import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
 import { fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
 import { computeDiscountsTotal } from "../../lib/utils";
 import { useOnlineStatus } from "../../hooks/useOnlineStatus";
@@ -399,17 +400,6 @@ const ARRIVAL_PROMPT_RADIUS_METERS = 150;
 // streamlined, mobile-optimized job view a field employee sees (sign-off,
 // checklist with photo upload, clock in/out — no admin fields) instead of
 // opening the full JobDetailModal for a job the OWNER is personally working.
-// True when this job's customer already got an automatic "on my way" text
-// today (sent when the crew finished the stop before). The manual On My Way
-// buttons ask before sending a second one.
-const autoOtwSentToday = (job: any): boolean => {
-  const day = localDateStr();
-  try { if (localStorage.getItem(`crm.otwAuto.${job?.id}@${day}`)) return true; } catch { /* private mode */ }
-  return (job?.commLog || []).some((c: any) => c?.date === day && /on my way message sent .*automatic/i.test(String(c?.note || "")));
-};
-const confirmSecondOtw = (job: any, name?: string): boolean =>
-  !autoOtwSentToday(job) || window.confirm(`${name || "This customer"} already got an automatic "on my way" text today. Send another?`);
-
 export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, companyName = "the company", onComplete, perms: permsOverride, maxLunchMinutes = 30, onJobCompleted, googleMapsKey = "", paidLunchBreaks = false, signOffDisclaimer = "", settings = {} as AppSettings, setEstimates = (() => {}) as any, setCustomers = (() => {}) as any, nextJob = null, nextJobCustomer = null, onUpdateOtherJob, laterJobsToday = [], onArrived, autoComplete = false, employeeName = "", employeeEmail = "", isPreview = false, employees = [] as Employee[], chemicals = [] as any[], busyDates = [] as string[] }: {
   job: Job; customer?: Customer; onBack: () => void;
   onUpdateJob: (patch: Partial<Job>) => void | Promise<any>; toast: (msg: string, tone?: any) => void;
@@ -1683,43 +1673,8 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         .then(() => logOutboundSmsToInbox({ contactName: `${customer.firstName} ${customer.lastName}`, contactPhone: customer.phone, customerId: customer.id, body: doneMsg }).catch(() => {}))
         .catch((e: any) => console.warn("[Complete Job] customer completion text failed:", e?.message));
     }
-    // FEATURE (owner report) — "On My Way" texts should go out on their own.
-    // Finishing a stop texts the crew's next stop today that they're on the
-    // way (trash can stops included). Once per stop per day, never to a
-    // customer who replied STOP, and not when the next stop is more than
-    // 90 minutes off (the crew isn't heading there yet). The owner can turn
-    // this off in Settings → Team.
-    const nextCust = nextJobCustomer as any;
-    const nextDate = nextJob?.scheduledDate || "";
-    const otwKey = nextJob ? `crm.otwAuto.${nextJob.id}@${nextDate}` : "";
-    let otwAlready = false;
-    try { otwAlready = !!otwKey && !!localStorage.getItem(otwKey); } catch { /* private mode */ }
-    const minutesUntilNext = nextJob?.scheduledTime ? (new Date(`${nextDate}T${nextJob.scheduledTime}`).getTime() - Date.now()) / 60000 : 0;
-    const otwAlreadyLogged = (nextJob?.commLog || []).some((c: any) => c?.date === localDateStr() && /on my way/i.test(String(c?.note || "")));
-    if (!isPreview && (settings as any)?.autoOnMyWayText !== false && nextJob && nextCust?.phone && !nextCust.smsOptOut
-        && settings?.twilioSid && nextDate === localDateStr() && nextJob.status !== "completed" && nextJob.status !== "cancelled"
-        && nextJob.id !== job.id && minutesUntilNext <= 90 && !otwAlready && !otwAlreadyLogged
-        // An earlier stop left open isn't where the crew is heading next.
-        && !(nextJob.scheduledTime && job.scheduledTime && nextJob.scheduledTime < job.scheduledTime)) {
-      try { localStorage.setItem(otwKey, "1"); } catch { /* private mode */ }
-      const company = settings?.companyName || "Crew Boss";
-      const otwMsg = (nextJob as any).serviceCategory === "trash_can"
-        ? `Hi ${nextCust.firstName || "there"}, ${company} is on the way to clean your trash cans now!`
-        : `Hi ${nextCust.firstName || "there"}, your ${company} crew just finished up nearby and is on the way to you now!`;
-      twilioSend(settings as any, nextCust.phone, otwMsg)
-        .then(() => {
-          logOutboundSmsToInbox({ contactName: `${nextCust.firstName || ""} ${nextCust.lastName || ""}`.trim(), contactPhone: nextCust.phone, customerId: nextCust.id, body: otwMsg }).catch(() => {});
-          toast(`📍 "On my way" text sent to ${nextCust.firstName || "the next customer"}`, "green");
-          // Log it on the next job so the owner sees it and the crew's On My
-          // Way button knows it already went out.
-          try { onUpdateOtherJob?.(nextJob.id, { commLog: [...(nextJob.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: "📍 On my way message sent via text (automatic)" }] } as any); } catch { /* best effort */ }
-        })
-        .catch((e: any) => {
-          try { localStorage.removeItem(otwKey); } catch { /* private mode */ }
-          console.warn("[Complete Job] automatic on-my-way text failed:", e?.message);
-          toast(`Couldn't text ${nextCust.firstName || "the next customer"} that you're on the way — tap On My Way on their job`, "yellow");
-        });
-    }
+    // Automatic "on my way" text with ETA to the next stop (lib/onMyWay.ts).
+    sendAutoOnMyWay({ finished: job, next: nextJob, customer: nextJobCustomer, settings, toast, logOnNextJob: onUpdateOtherJob, isPreview });
     setCompleteSummary({ hours: hrs, amount: Number(job.amount) || 0, paymentStatus: paymentStatus === "Paid" ? `Paid (${patch.paymentType})` : invoiceSent ? "Unpaid — Invoice Sent" : "Unpaid" });
     setCompleteStep("summary");
     try {

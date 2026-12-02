@@ -23,6 +23,7 @@ import {
 import { fmt, uid, today, localDateStr, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, weekdayLabels, computeNextRecurringDate, describeRecurringSchedule, isEmployeeUnavailable, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, withTimeout, getEffectiveRate, totalJobPhotoCount, stripLegacyJobFields, nextVisitBase,insertClientIdRowWithRetry, insertJobRequestSafely, buildJobCalendarDescription } from "../../lib/utils";
 const weatherRisk = (_dateStr: string): {icon: string; level: string; reason: string} | null => null;
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
+import { sendAutoOnMyWay, pickNextStop } from "../../lib/onMyWay";
 import { twilioSend, sendEmail, emailShell, emailButton, getFreshOwnerGoogleToken, logOutboundSmsToInbox } from "../../lib/messaging";
 import { supabase } from "../../lib/supabase";
 import { deleteByIds } from "../../lib/dbBulk";
@@ -363,6 +364,19 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
           .then(() => logOutboundSmsToInbox({ contactName: `${c.firstName} ${c.lastName}`, contactPhone: c.phone, customerId: c.id, body: msg }).catch(() => {}))
           .catch((e: any) => console.warn("[JobsPage] scheduled-confirmation text failed:", e?.message));
       }
+    }
+    // Automatic "on my way" text with ETA to the same crew's next stop today
+    // (lib/onMyWay.ts). Trash can stops included.
+    if (ns === "completed" && before && before.status !== "completed") {
+      const crewOf = (x: any) => (Array.isArray(x?.crew) ? x.crew : []).map((m: any) => String(m?.id ?? m?.employeeId ?? m)).filter(Boolean);
+      const mine = crewOf(before);
+      const sameRun = jobs.filter((x: any) => {
+        const theirs = crewOf(x);
+        return mine.length ? theirs.some((id: string) => mine.includes(id)) : (theirs.length === 0 && (x as any).serviceCategory === (before as any).serviceCategory);
+      });
+      const next = pickNextStop(before, sameRun);
+      if (next) sendAutoOnMyWay({ finished: before, next, customer: customers.find((c: any) => c.id === next.customerId) || null, settings, toast,
+        logOnNextJob: (id, p) => saveJobStatus([id], p as any) });
     }
     // Job completed thank-you text (separate from review request)
     if (ns === "completed" && statusText) {

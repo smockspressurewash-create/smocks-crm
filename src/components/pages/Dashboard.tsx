@@ -58,6 +58,7 @@ const DASH_POST_DEFAULTS = [
   { id: "post4", label: "Take after photos", done: false },
 ];
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
+import { sendAutoOnMyWay, pickNextStop } from "../../lib/onMyWay";
 import { twilioSend, sendOwnerGmailOnly, logOutboundSmsToInbox, emailShell } from "../../lib/messaging";
 import { showSendReport, okResult, failResult } from "../../lib/sendReport";
 
@@ -830,6 +831,12 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     const patch: any = { status: "completed", completedAt: new Date().toISOString() };
     if (j.clockInAt) { patch.clockInAt = null; patch.loggedHours = Math.round(((Number(j.loggedHours) || 0) + (Date.now() - j.clockInAt) / 3600000) * 100) / 100; }
     await ownerUpdateJob(j.id, patch);
+    // Owner report: once Will is running his route, finishing a stop texts
+    // the next customer that he's on the way, with an ETA (lib/onMyWay.ts).
+    {
+      const next = pickNextStop(j, ownerDayStops);
+      if (next) sendAutoOnMyWay({ finished: j, next, customer: customers.find((c: any) => c.id === next.customerId) || null, settings, toast, logOnNextJob: (id, p) => ownerUpdateJob(id, p) });
+    }
     if (j.isRecurring) {
       const nextJob: any = { ...nextVisitBase(j), id: uid(), googleEventId: null, status: "scheduled", scheduledDate: computeNextRecurringDate(j, j.scheduledDate), loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null, signOff: null, photos: [], videos: [], commLog: [], checklist: (j.checklist || []).map((c: any) => ({ ...c, done: false })), preChecklist: (j.preChecklist || []).map((c: any) => ({ ...c, done: false })), duringChecklist: (j.duringChecklist || []).map((c: any) => ({ ...c, done: false })), postChecklist: (j.postChecklist || []).map((c: any) => ({ ...c, done: false })), paymentStatus: undefined, amountCollected: undefined };
       setJobs((prev: any[]) => [...prev, nextJob]);

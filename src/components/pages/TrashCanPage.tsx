@@ -896,6 +896,11 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
             onChange={e => setSettings?.((prev: any) => ({ ...prev, trashDayOfText: e.target.checked }))} />
           <span><span className="font-semibold text-white/85">Text customers the morning of their cleaning</span> — everyone with a cleaning today gets one text after 7am ("your trash can cleaning is today"). Skips anyone who replied STOP.</span>
         </label>
+        <label className="flex items-start gap-2 text-[11px] text-white/70 cursor-pointer select-none" data-trash-eve-text>
+          <input type="checkbox" className="mt-0.5 accent-red-500" checked={(settings as any)?.trashDayBeforeText !== false}
+            onChange={e => setSettings?.((prev: any) => ({ ...prev, trashDayBeforeText: e.target.checked }))} />
+          <span><span className="font-semibold text-white/85">Text customers the evening before</span> — everyone with a cleaning tomorrow gets one text after 5pm ("your trash can cleaning is tomorrow").</span>
+        </label>
         {upcomingDays.length === 0 ? (
           <div className="text-center py-6 text-white/30 text-xs">No trash can days scheduled yet — add customers on the Customers tab.</div>
         ) : (
