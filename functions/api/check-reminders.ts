@@ -25,7 +25,7 @@ import { runModelWatch } from "./_lib/modelWatch";
 import { getOwnerSecrets } from "./_lib/ownerSecrets";
 import { continueBulkSends, toE164 } from "./_lib/bulkTextSend";
 import { runBirthdayOffers } from "./_lib/birthdayOffers";
-import { runTrashDayTexts, rollForwardTrashStops } from "./_lib/trashDayTexts";
+import { runTrashDayTexts, rollForwardTrashStops, ensureNextTrashVisits } from "./_lib/trashDayTexts";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 
@@ -72,11 +72,12 @@ export const onRequest = async (context: { request: Request; env: Record<string,
   // Missed repeat visits move to their next date first, so today's texts,
   // the home page and Google Calendar all see today's real stops.
   const rolled = await rollForwardTrashStops(headers).catch((e: any) => { console.warn("[check-reminders] roll forward failed:", e?.message); return { moved: 0 }; });
+  const booked = await ensureNextTrashVisits(headers).catch((e: any) => { console.warn("[check-reminders] next-visit check failed:", e?.message); return { booked: 0 }; });
   // "Your trash can cleaning is today" texts (_lib/trashDayTexts.ts).
   const trashDayRun = await runTrashDayTexts(headers, serviceRoleKey, twilioFor).catch((e: any) => ({ sent: 0, failed: 0, owners: 0, errors: [String(e?.message || e)] }));
   if (trashDayRun.errors.length) console.warn("[check-reminders] trash day texts:", trashDayRun.errors.slice(0, 20).join(" | "));
   // Counts only: this endpoint can be called without a key.
-  const trashDay = { sent: trashDayRun.sent, failed: trashDayRun.failed, owners: trashDayRun.owners, rolledForward: rolled.moved };
+  const trashDay = { sent: trashDayRun.sent, failed: trashDayRun.failed, owners: trashDayRun.owners, rolledForward: rolled.moved, nextVisitsBooked: booked.booked };
 
   const dueRes = await fetch(`${SUPABASE_URL}/rest/v1/alfred_reminders?sent=eq.false&due_at=lte.${encodeURIComponent(new Date().toISOString())}&select=id,owner_id,phone,message,due_at,recurring`, { headers });
   const due = await dueRes.json().catch(() => []);

@@ -1,5 +1,5 @@
 // auto-extracted from Crew Boss OS monolith
-import { jobTaxSplit } from "../../lib/jobWrite";
+import { jobTaxSplit, tolerantJobWrite } from "../../lib/jobWrite";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { IS_PREVIEW } from "../../lib/preview";
 import {
@@ -873,13 +873,14 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     if (j.isRecurring) {
       const nextJob: any = { ...nextVisitBase(j), id: uid(), googleEventId: null, status: "scheduled", scheduledDate: computeNextRecurringDate(j, j.scheduledDate), loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null, signOff: null, photos: [], videos: [], commLog: [], checklist: (j.checklist || []).map((c: any) => ({ ...c, done: false })), preChecklist: (j.preChecklist || []).map((c: any) => ({ ...c, done: false })), duringChecklist: (j.duringChecklist || []).map((c: any) => ({ ...c, done: false })), postChecklist: (j.postChecklist || []).map((c: any) => ({ ...c, done: false })), paymentStatus: undefined, amountCollected: undefined };
       setJobs((prev: any[]) => [...prev, nextJob]);
-      const r = await (supabase as any).from("jobs").insert(nextJob);
-      if (r?.error) {
-        const { completedAt, videos, signOff, ...core } = nextJob;
-        const r2 = await (supabase as any).from("jobs").insert(core);
-        if (r2?.error) toast?.("Stop done ✓ — but the next visit didn't save: " + r2.error.message, "red");
-        else toast?.(`Stop done ✓ — next visit ${nextJob.scheduledDate}`, "green");
-      } else toast?.(`Stop done ✓ — next visit ${nextJob.scheduledDate}`, "green");
+      // BUG FIX (owner report 2026-12-02: finished quarterly stops showed "Off
+      // schedule") — the next visit was a copy of the job in this tab's memory,
+      // which can carry fields the jobs table doesn't have, and PostgREST then
+      // refuses the whole row. Drop whatever column it names and try again.
+      // (The server also books any next visit still missing: trashDayTexts.ts.)
+      const r = await tolerantJobWrite(nextJob, row => (supabase as any).from("jobs").insert(row).select("id"));
+      if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) toast?.("Stop done ✓ — but the next visit didn't save" + (r?.error?.message ? ": " + r.error.message : "") + ". It will be booked automatically within a few minutes.", "yellow");
+      else toast?.(`Stop done ✓ — next visit ${nextJob.scheduledDate}`, "green");
     } else toast?.("Stop done ✓", "green");
     setOwnerFinishing(false);
   };

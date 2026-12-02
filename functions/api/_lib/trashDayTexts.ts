@@ -127,6 +127,64 @@ export async function rollForwardTrashStops(authHeaders: Record<string, string>,
   return out;
 }
 
+// OWNER REPORT (2026-12-02): stops finished from the home page showed "Off
+// schedule" — the next quarterly visit never saved. For every repeating trash
+// can stop finished in the last 3 days whose customer has no open trash can
+// stop (and wasn't taken off the schedule or deleted), book its next visit (a copy of the finished row, next repeat date,
+// visit-only fields cleared). Runs with the scheduler; one per customer.
+export async function ensureNextTrashVisits(authHeaders: Record<string, string>, budgetMs = 8000): Promise<{ booked: number }> {
+  const deadline = Date.now() + budgetMs;
+  const out = { booked: 0 };
+  const since = new Date(Date.now() - 3 * 86400000).toISOString();
+  const doneRes = await fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=eq.completed&isRecurring=is.true&completedAt=gte.${encodeURIComponent(since)}&select=*&order=completedAt.desc&limit=2000`, { headers: authHeaders }).catch(() => null);
+  const done: any[] = doneRes?.ok ? await doneRes.json().catch(() => []) : [];
+  if (!Array.isArray(done) || done.length === 0) return out;
+  const openRes = await fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=in.(scheduled,in_progress)&select=customerId,owner_id&limit=10000`, { headers: authHeaders }).catch(() => null);
+  const open: any[] = openRes?.ok ? await openRes.json().catch(() => []) : [];
+  if (!Array.isArray(open)) return out;
+  const hasOpen = new Set(open.map(o => `${o.owner_id}|${o.customerId}`));
+  // Never re-book a customer taken off the schedule (a cancelled stop) or deleted.
+  const custIds = [...new Set(done.map(j => j.customerId).filter(Boolean))];
+  const offRes = await fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=eq.cancelled&customerId=in.(${custIds.map(encodeURIComponent).join(",")})&select=customerId,owner_id&limit=5000`, { headers: authHeaders }).catch(() => null);
+  const off: any[] = offRes?.ok ? await offRes.json().catch(() => null) : null;
+  const custRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=in.(${custIds.map(encodeURIComponent).join(",")})&select=id,owner_id&limit=5000`, { headers: authHeaders }).catch(() => null);
+  const custs: any[] = custRes?.ok ? await custRes.json().catch(() => null) : null;
+  if (!Array.isArray(off) || !Array.isArray(custs)) return out; // can't check safely: do nothing
+  const stopped = new Set(off.map(o => `${o.owner_id}|${o.customerId}`));
+  const exists = new Set(custs.map(c => `${c.owner_id}|${c.id}`));
+  const seen = new Set<string>();
+  for (const j of done) {
+    if (Date.now() > deadline) break;
+    const key = `${j.owner_id}|${j.customerId}`;
+    if (!j.customerId || !j.owner_id || hasOpen.has(key) || seen.has(key) || stopped.has(key) || !exists.has(key)) continue;
+    seen.add(key); // only the latest finished visit per customer
+    const nextDate = nextRepeatDate(j, String(j.scheduledDate || j.completedAt || "").slice(0, 10));
+    if (!nextDate || nextDate <= String(j.scheduledDate || "").slice(0, 10)) continue;
+    const row: any = { ...j };
+    for (const f of ["organizationId", "org_id", "inconvenienceFeeCharged", "inconvenienceFeeChargedAt", "inconvenienceFeePendingConfirmation", "created_at", "updated_at"]) delete row[f];
+    const reset = (list: any) => Array.isArray(list) ? list.map((c: any) => ({ ...c, done: false })) : list;
+    Object.assign(row, {
+      id: crypto.randomUUID(), status: "scheduled", scheduledDate: nextDate, completedAt: null, arrivedAt: null, clockInAt: null,
+      loggedHours: 0, googleEventId: null, signOff: null, photos: [], videos: [], paymentStatus: null, paymentType: null, amountCollected: null,
+      invoiceSentAt: null, pipelineStage: null, lunchStartAt: null, lunchMinutes: null, lunchExceeded: null,
+      checklist: reset(j.checklist), preChecklist: reset(j.preChecklist), duringChecklist: reset(j.duringChecklist), postChecklist: reset(j.postChecklist),
+      commLog: [{ id: crypto.randomUUID(), type: "note", date: nextDate, note: `Next visit booked automatically after the ${String(j.scheduledDate).slice(0, 10)} visit` }],
+      createdAt: new Date().toISOString(),
+    });
+    if ("crewGoogleEventIds" in row) row.crewGoogleEventIds = {};
+    let body = row;
+    for (let i = 0; i < 8; i++) {
+      const ins = await fetch(`${SUPABASE_URL}/rest/v1/jobs`, { method: "POST", headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" }, body: JSON.stringify(body) }).catch(() => null);
+      if (ins?.ok) { out.booked++; hasOpen.add(key); break; }
+      const msg = ins ? await ins.text().catch(() => "") : "";
+      const m = msg.match(/Could not find the '([^']+)' column/);
+      if (!m || !(m[1] in body)) { console.warn("[ensureNextTrashVisits] insert failed:", ins?.status, msg.slice(0, 160)); break; }
+      const { [m[1]]: _gone, ...rest } = body; body = rest;
+    }
+  }
+  return out;
+}
+
 export async function runTrashDayTexts(
   authHeaders: Record<string, string>,
   serviceRoleKey: string,

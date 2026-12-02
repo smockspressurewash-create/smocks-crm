@@ -363,17 +363,39 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const dayJobs = (dayStops || trashJobs.filter(j => j.scheduledDate === routeDate)).filter(j => j.status !== "cancelled" && j.status !== "completed");
     if (dayJobs.length === 0) { toast?.("No trash-can jobs scheduled that day", "yellow"); return; }
     setRouteBuilding(true);
-    const [{ coords, missing, error, far }, start] = await Promise.all([coordsForJobs(dayJobs), startCoords()]);
+    // OWNER REQUEST (2026-12-02, mid-route): optimizing today after some
+    // stops are done starts from where the crew is now (phone location, else
+    // the last finished stop) and from the current time, not from the shop
+    // at the start of the day. Finished stops are never moved.
+    const isToday = routeDate === today();
+    const doneToday = isToday ? trashJobs.filter(j => j.status === "completed" && j.scheduledDate === routeDate) : [];
+    const midRoute = isToday && doneToday.length > 0;
+    const hereNow = (): Promise<{ lat: number; lng: number } | null> => new Promise(res => {
+      try {
+        if (!navigator.geolocation) return res(null);
+        navigator.geolocation.getCurrentPosition(p => res({ lat: p.coords.latitude, lng: p.coords.longitude }), () => res(null), { timeout: 6000, maximumAge: 120000 });
+      } catch { res(null); }
+    });
+    const lastDone = [...doneToday].sort((a: any, b: any) => String(a.completedAt || a.scheduledTime || "").localeCompare(String(b.completedAt || b.scheduledTime || ""))).pop() as any;
+    const [{ coords, missing, error, far }, shopStart, gps] = await Promise.all([coordsForJobs(dayJobs), startCoords(), midRoute ? hereNow() : Promise.resolve(null)]);
+    const start = midRoute
+      ? (gps || (typeof lastDone?.lat === "number" && typeof lastDone?.lng === "number" ? { lat: lastDone.lat, lng: lastDone.lng } : shopStart))
+      : shopStart;
     setRouteBuilding(false);
     const inputs = dayJobs.map(j => ({ id: j.id, ...(coords[j.id] || {}), scheduledTime: j.scheduledTime, estMinutes: ((j as any).cansCount || 1) * minutesPerCan }));
     // The saved order (by time) is the starting point for "saved" and for
     // optimizing around locked stops.
     const savedOrder = [...inputs].sort((a, b) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"));
     const lockedHere = new Set(dayJobs.filter(j => routeLocks[j.customerId]).map(j => j.id));
+    // Locked stops keep the spot they have on screen (after arrows / drag),
+    // not their spot in the last saved order.
+    const screenIds: string[] = route ? route.filter((e: any) => e.kind === "job").map((e: any) => e.jobId) : [];
+    const byInput = new Map(inputs.map(x => [x.id, x]));
+    const lockBase = screenIds.length === inputs.length && screenIds.every(id => byInput.has(id)) ? screenIds.map(id => byInput.get(id)!) : savedOrder;
     const entries = mode === "saved"
       ? buildOptimizedRoute(savedOrder, { ...routeLunch, start, keepOrder: true })
       : lockedHere.size > 0
-        ? buildOptimizedRoute(orderWithLocks(savedOrder, lockedHere, start), { ...routeLunch, start, keepOrder: true })
+        ? buildOptimizedRoute(orderWithLocks(lockBase, lockedHere, start), { ...routeLunch, start, keepOrder: true })
         : buildOptimizedRoute(inputs, { ...routeLunch, start });
     setRouteInputs(inputs);
     setRouteStartPt(start);
@@ -381,9 +403,11 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     // The day starts at the earliest time already on that day's stops (the
     // owner's own start), else 9:00.
     const times = dayJobs.map(j => hhmmToMin(j.scheduledTime)).filter((n): n is number => n != null);
-    setRouteStart(times.length ? Math.min(...times) : 540);
+    const nowMin = (() => { const d = new Date(); return Math.ceil((d.getHours() * 60 + d.getMinutes() + 5) / 5) * 5; })();
+    setRouteStart(midRoute && mode === "optimize" ? Math.max(nowMin, times.length ? Math.min(...times) : 0) : (times.length ? Math.min(...times) : 540));
     setRouteNote(missing ? `${missing} stop${missing !== 1 ? "s" : ""} couldn't be placed on the map${error ? " (" + error + ")" : ""} — they're at the end. Check the address on the customer.` : "");
     if (missing) toast?.(`${missing} address${missing !== 1 ? "es" : ""} couldn't be found on the map${error ? " — " + error : ""}`, "yellow");
+    if (midRoute && !missing && !far?.length) setRouteNote(`${doneToday.length} stop${doneToday.length !== 1 ? "s" : ""} already done today and left as they are. The rest start from ${gps ? "where you are now" : "your last finished stop"}, at the current time.`);
     if (far?.length) setRouteNote(`Map location looks wrong for ${far.join(", ")} (far from the other stops). Check the address on the customer; ${far.length === 1 ? "it's" : "they're"} kept in place, not routed.`);
     setRoute(entries);
     setRouteSaved(mode === "saved");
