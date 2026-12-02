@@ -24,6 +24,7 @@ import { fmt, uid, today, localDateStr, daysFromNow, daysSince, filterByTimefram
 const weatherRisk = (_dateStr: string): {icon: string; level: string; reason: string} | null => null;
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop } from "../../lib/onMyWay";
+import { chargeOnFinish } from "../../lib/autoCharge";
 import { twilioSend, sendEmail, emailShell, emailButton, getFreshOwnerGoogleToken, logOutboundSmsToInbox } from "../../lib/messaging";
 import { supabase } from "../../lib/supabase";
 import { deleteByIds } from "../../lib/dbBulk";
@@ -368,6 +369,8 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
     // Automatic "on my way" text with ETA to the same crew's next stop today
     // (lib/onMyWay.ts). Trash can stops included.
     if (ns === "completed" && before && before.status !== "completed") {
+      // Card on file charged when the stop is finished (lib/autoCharge.ts).
+      chargeOnFinish({ job: { ...before, ...statusPatch(ns), ...extra }, customer: customers.find((c: any) => c.id === before.customerId) || null, settings, saveJob: (id, p) => saveJobStatus([id], p as any), toast });
       const crewOf = (x: any) => (Array.isArray(x?.crew) ? x.crew : []).map((m: any) => String(m?.id ?? m?.employeeId ?? m)).filter(Boolean);
       const mine = crewOf(before);
       const sameRun = jobs.filter((x: any) => {

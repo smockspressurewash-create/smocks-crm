@@ -59,6 +59,7 @@ const DASH_POST_DEFAULTS = [
 ];
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
+import { chargeOnFinish } from "../../lib/autoCharge";
 import { twilioSend, sendOwnerGmailOnly, logOutboundSmsToInbox, emailShell } from "../../lib/messaging";
 import { showSendReport, okResult, failResult } from "../../lib/sendReport";
 
@@ -864,6 +865,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     const patch: any = { status: "completed", completedAt: new Date().toISOString() };
     if (j.clockInAt) { patch.clockInAt = null; patch.loggedHours = Math.round(((Number(j.loggedHours) || 0) + (Date.now() - j.clockInAt) / 3600000) * 100) / 100; }
     await ownerUpdateJob(j.id, patch);
+    // Owner request: charge the card on file when a trash can stop is
+    // finished (lib/autoCharge.ts — Trash Cans → Settings switch).
+    await chargeOnFinish({ job: { ...j, ...patch }, customer: customers.find((c: any) => c.id === j.customerId) || null, settings, saveJob: ownerUpdateJob, toast });
     // Owner report: once Will is running his route, finishing a stop texts
     // the next customer that he's on the way, with an ETA (lib/onMyWay.ts).
     {

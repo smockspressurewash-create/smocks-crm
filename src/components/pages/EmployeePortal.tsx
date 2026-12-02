@@ -32,6 +32,7 @@ import { SopModal } from "../ui/SopModal";
 import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethods } from "../../lib/stripe";
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
 import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
+import { autoChargeEligible } from "../../lib/autoCharge";
 import { fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
 import { computeDiscountsTotal } from "../../lib/utils";
 import { useOnlineStatus } from "../../hooks/useOnlineStatus";
@@ -1872,16 +1873,17 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
                   // charge it right here and skip straight past the manual
                   // "did they pay / how did they pay" screens — those stay
                   // exactly as they were for every non-opted-in job.
-                  const autoEligible = !!(job.isRecurring && (customer as any)?.autoChargeRecurringJobs && customer?.savedPaymentMethodId && customer?.stripeCustomerId && effPerms.can_process_payments && settings?.stripePublishableKey);
+                  // Also: trash can stops when the owner turned on "Charge trash
+                  // can customers' card when a stop is finished" (lib/autoCharge.ts).
+                  const autoEligible = !!(String((job as any).paymentStatus || "").toLowerCase() !== "paid" && effPerms.can_process_payments && autoChargeEligible(job, customer, settings));
                   if (!autoEligible) { setCompleteStep("payment"); return; }
                   setChargingCardNow(true);
                   try {
                     await chargeSavedPaymentMethod(customer.stripeCustomerId!, customer.savedPaymentMethodId!, Math.round(jobChargedOf(job) * 100), "usd", `Recurring job — ${job.address || ""}`, undefined, (job as any).owner_id);
                     toast(`Auto-charged ${fmt(jobChargedOf(job))} to card on file ✓`, "green");
-                    sendPaymentReceipt({
-                      customerPhone: customer?.phone, customerEmail: customer?.email, customerFirstName: customer?.firstName, customerId: customer?.id,
-                      amountCents: Math.round(jobChargedOf(job) * 100), description: `Job at ${job.address || ""}`, ownerId: (job as any).owner_id,
-                    }).catch((e: any) => console.warn("[PaymentReceipt] failed:", e?.message));
+                    // No receipt here: every way out of the tip step below
+                    // ("No tip — finish up" or a tip) already sends one, so
+                    // sending here too texted the customer twice.
                     setPaidChoice("yes");
                     setCompleteStep("tip");
                   } catch (e: any) {

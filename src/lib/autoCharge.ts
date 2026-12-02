@@ -1,0 +1,81 @@
+// Charge the card on file when a stop is finished.
+//
+// Owner request (2026-12-02): "for trash can cleaning clients, usually he
+// doesn't send an invoice, he just charges them with a card... automatically
+// charges them once he finishes the job."
+//
+// Called from every place a stop can be finished (owner home page "Finish
+// job", Jobs page status change; the crew app's Complete wizard has its own
+// copy of the same rule). A job is charged when:
+//   - it isn't already paid, and has an amount;
+//   - the customer has a saved card (Stripe customer + saved card) and
+//     Stripe is set up;
+//   - and either it's a trash can stop and "Charge trash can customers'
+//     card when a stop is finished" is on (Trash Cans → Settings), or the
+//     customer has "Auto-charge on completion" on for a repeating job.
+// One charge per job: a claim in this browser plus the job's own paid status
+// stop a double tap or a second device from charging twice, and Stripe's
+// own duplicate check covers a retry within a minute. The result is saved on
+// the job (paid + card, or a "card charge failed" note and tag) so nothing is
+// lost if the charge fails.
+import type { Job } from "../types";
+import { chargeSavedPaymentMethod, sendPaymentReceipt } from "./stripe";
+import { localDateStr, fmt } from "./utils";
+
+export const jobAmountDue = (job: any): number => {
+  const n = Number(job?.amount);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+};
+
+export const autoChargeEligible = (job: any, customer: any, settings: any): boolean => {
+  if (!job || !customer || jobAmountDue(job) <= 0) return false;
+  if (String(job.paymentStatus || "").toLowerCase() === "paid") return false;
+  if (!customer.stripeCustomerId || !customer.savedPaymentMethodId || !settings?.stripePublishableKey) return false;
+  const trashRule = job.serviceCategory === "trash_can" && settings?.trashAutoCharge === true;
+  const customerRule = !!job.isRecurring && !!customer.autoChargeRecurringJobs;
+  return trashRule || customerRule;
+};
+
+const claimKey = (job: any) => `crm.autoCharge.${job?.id}`;
+
+export const chargeOnFinish = async (opts: {
+  job: any; customer: any; settings: any;
+  saveJob: (jobId: string, patch: Partial<Job>) => any;
+  toast?: (msg: string, color?: string) => void;
+}): Promise<"charged" | "skipped" | "failed"> => {
+  const { job, customer, settings, saveJob, toast } = opts;
+  if (!autoChargeEligible(job, customer, settings)) return "skipped";
+  try { if (localStorage.getItem(claimKey(job))) return "skipped"; localStorage.setItem(claimKey(job), String(Date.now())); } catch { /* private mode */ }
+  const amount = jobAmountDue(job);
+  const day = localDateStr();
+  const who = customer.firstName || "the customer";
+  try {
+    const intent: any = await chargeSavedPaymentMethod(
+      customer.stripeCustomerId, customer.savedPaymentMethodId, Math.round(amount * 100), "usd",
+      `${job.serviceCategory === "trash_can" ? "Trash can cleaning" : "Service"} ${job.scheduledDate || day} — ${job.address || ""}`.trim(),
+      undefined, job.owner_id,
+    );
+    const status = String(intent?.status || "");
+    if (status !== "succeeded" && status !== "processing") throw new Error(status === "requires_action" ? "the card needs the customer to approve it" : `card status: ${status || "unknown"}`);
+    await saveJob(job.id, {
+      paymentStatus: "Paid", paymentType: "Card", amountCollected: amount, pipelineStage: "paid",
+      commLog: [...(job.commLog || []), { id: `charge-${Date.now()}`, type: "note" as const, date: day, note: `💳 Charged ${fmt(amount)} to card on file automatically${intent?.id ? ` (${intent.id})` : ""}` }],
+    } as any);
+    sendPaymentReceipt({
+      customerPhone: customer.phone, customerEmail: customer.email, customerFirstName: customer.firstName, customerId: customer.id,
+      amountCents: Math.round(amount * 100), description: `Job at ${job.address || ""}`, ownerId: job.owner_id,
+    }).catch(() => {});
+    toast?.(`💳 Charged ${who} ${fmt(amount)} on their card ✓`, "green");
+    return "charged";
+  } catch (e: any) {
+    try { localStorage.removeItem(claimKey(job)); } catch { /* private mode */ }
+    const reason = e?.message || "unknown error";
+    await Promise.resolve(saveJob(job.id, {
+      paymentStatus: "Pending",
+      tags: Array.from(new Set([...(job.tags || []), "Card failed"])),
+      commLog: [...(job.commLog || []), { id: `charge-fail-${Date.now()}`, type: "note" as const, date: day, note: `⚠️ Automatic card charge of ${fmt(amount)} failed: ${reason}` }],
+    } as any)).catch(() => {});
+    toast?.(`Couldn't charge ${who}'s card (${reason}). Marked unpaid with a "Card failed" tag — collect another way.`, "red");
+    return "failed";
+  }
+};

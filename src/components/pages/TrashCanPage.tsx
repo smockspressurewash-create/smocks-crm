@@ -1423,6 +1423,25 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       </>}
 
       {tab === "settings" && <>
+      {/* Owner request: trash can customers are charged on their card, not
+          invoiced. When on, finishing a stop (home page, Jobs page or crew
+          app) charges the job's price to the customer's saved card and marks
+          it paid (lib/autoCharge.ts). Off by default. */}
+      {(() => {
+        const withCard = (trashCanCustomers as any[]).filter(c => c.stripeCustomerId && c.savedPaymentMethodId);
+        const without = (trashCanCustomers as any[]).filter(c => !(c.stripeCustomerId && c.savedPaymentMethodId));
+        const on = (settings as any)?.trashAutoCharge === true;
+        return <Glass className="p-4 space-y-2" data-trash-autocharge>
+          <label className="flex items-start gap-2 text-xs cursor-pointer select-none">
+            <input type="checkbox" className="mt-0.5 accent-red-500" checked={on}
+              onChange={e => setSettings?.((prev: any) => ({ ...prev, trashAutoCharge: e.target.checked }))} />
+            <span><span className="font-semibold text-white/90">Charge the card on file when a stop is finished</span>
+              <span className="block text-white/55 mt-0.5">Tapping Finish job charges that stop's price to the customer's saved card and marks it paid, with a receipt text. No invoice. If a card is declined, the stop is marked unpaid with a "Card failed" tag.</span></span>
+          </label>
+          {!(settings as any)?.stripePublishableKey && <div className="text-[11px] text-yellow-300">Stripe isn't connected yet (Settings → Integrations), so nothing can be charged.</div>}
+          <div className="text-[11px] text-white/50">{withCard.length} of {trashCanCustomers.length} trash can customers have a card saved{on ? " and will be charged" : ""}.{without.length > 0 ? ` No card yet: ${without.slice(0, 8).map((c: any) => `${c.firstName} ${c.lastName}`.trim()).join(", ")}${without.length > 8 ? ` and ${without.length - 8} more` : ""} — save a card on the customer to include them.` : ""}</div>
+        </Glass>;
+      })()}
       <Glass className="p-4 space-y-3">
         <div className="font-semibold text-sm flex items-center gap-2"><Trash2 size={14} className="text-red-400" />Pricing & Scheduling</div>
         <div className="grid sm:grid-cols-2 gap-3">
