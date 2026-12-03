@@ -122,7 +122,7 @@ export function CustomerModal({ open, onClose, data, onSave, mapsKey = "", custo
                 the owner for a yes/no. */}
             <label className="flex items-center gap-1.5 mt-2 text-[10px] text-purple-300/80 cursor-pointer">
               <input type="checkbox" checked={!!(f as any).alfredAutoRespond} onChange={e => setF({ ...(f as any), alfredAutoRespond: e.target.checked } as any)} className="accent-purple-500" />
-              🤖 Let Alfred answer this customer's texts (pricing/appointment questions directly; reschedule requests still ask you first)
+              🤖 Let Alfred answer this customer's texts (what Alfred may do: Settings → Alfred for customers)
             </label>
           </div>
           <div>

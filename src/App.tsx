@@ -6291,6 +6291,7 @@ export function App() {
         setJobs={setJobs}
         markRecentlyDeleted={markRecentlyDeleted}
         customers={customers}
+        setCustomers={setCustomers}
         estimates={estimates}
         campaigns={campaigns}
         services={services}

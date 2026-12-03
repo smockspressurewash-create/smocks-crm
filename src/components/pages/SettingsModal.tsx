@@ -81,6 +81,7 @@ import { PinSettings } from "../ui/PinSettings";
 import { ServiceCatalogSection } from "../ui/ServiceCatalogSection";
 import { TemplateEditor } from "../ui/TemplateEditor";
 import { AIModelsSection } from "../ui/AIModelsSection";
+import { AlfredCustomersSection } from "../ui/AlfredCustomersSection";
 import { ChemicalModal } from "../ui/ChemicalModal";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
@@ -94,7 +95,7 @@ const isValidHttpsUrl = (value: string): boolean => {
   }
 };
 
-export function SettingsModal({ open, onClose, settings, setSettings, jobs = [], setJobs = (() => {}) as any, customers = [], estimates = [], campaigns = [], services, setServices, emailTemplates, setEmailTemplates, smsTemplates, setSmsTemplates, estimateTemplates = [], setEstimateTemplates = (() => {}) as any, modelStatus = {}, setModelStatus = (() => {}) as any, employees = [], toast, onSignOut, signingOut = false, restrictToProfile = false, onAddManager, markRecentlyDeleted, initialSection }: { open?: any; onClose?: any; settings?: any; setSettings?: any; jobs?: any[]; setJobs?: any; customers?: any[]; estimates?: any[]; campaigns?: any[]; services?: any; setServices?: any; emailTemplates?: any; setEmailTemplates?: any; smsTemplates?: any; setSmsTemplates?: any; estimateTemplates?: any[]; setEstimateTemplates?: any; modelStatus?: any; setModelStatus?: any; employees?: any[]; toast?: any; onSignOut?: () => void; signingOut?: boolean; restrictToProfile?: boolean; onAddManager?: () => void; markRecentlyDeleted?: (table: "jobs" | "customers" | "estimates", ids: string[]) => void; initialSection?: string }) {
+export function SettingsModal({ open, onClose, settings, setSettings, jobs = [], setJobs = (() => {}) as any, customers = [], setCustomers, estimates = [], campaigns = [], services, setServices, emailTemplates, setEmailTemplates, smsTemplates, setSmsTemplates, estimateTemplates = [], setEstimateTemplates = (() => {}) as any, modelStatus = {}, setModelStatus = (() => {}) as any, employees = [], toast, onSignOut, signingOut = false, restrictToProfile = false, onAddManager, markRecentlyDeleted, initialSection }: { open?: any; onClose?: any; settings?: any; setSettings?: any; jobs?: any[]; setJobs?: any; customers?: any[]; setCustomers?: any; estimates?: any[]; campaigns?: any[]; services?: any; setServices?: any; emailTemplates?: any; setEmailTemplates?: any; smsTemplates?: any; setSmsTemplates?: any; estimateTemplates?: any[]; setEstimateTemplates?: any; modelStatus?: any; setModelStatus?: any; employees?: any[]; toast?: any; onSignOut?: () => void; signingOut?: boolean; restrictToProfile?: boolean; onAddManager?: () => void; markRecentlyDeleted?: (table: "jobs" | "customers" | "estimates", ids: string[]) => void; initialSection?: string }) {
   const [f, setF] = useState(settings);
   const [sec, setSec] = useState("profile");
   // BUG FIX — "Settings always opens to API keys instead of my profile."
@@ -648,6 +649,8 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
         // Models," which doesn't read as "the Alfred settings" to someone
         // looking for it by name.
         { key: "models", label: "Alfred", icon: Bot },
+        // One place for "let Alfred text my customers" and what it may do.
+        { key: "alfredCustomers", label: "Alfred for customers", icon: MessageSquare },
         { key: "company", label: "Company", icon: Settings },
         { key: "billing", label: "Billing", icon: CreditCard },
         { key: "services", label: "Services", icon: Briefcase },
@@ -928,6 +931,7 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
             );
           })()}
 
+          {sec === "alfredCustomers" && <AlfredCustomersSection f={f} setF={setF} setSettings={setSettings} customers={customers} setCustomers={setCustomers} jobs={jobs} toast={toast} />}
           {sec === "models" && <AIModelsSection f={f} setF={setF} setSettings={setSettings} modelStatus={modelStatus} setModelStatus={setModelStatus} employees={employees} toast={toast} />}
 
           {sec === "services" && <ServiceCatalogSection services={services} setServices={setServices} toast={toast} />}
