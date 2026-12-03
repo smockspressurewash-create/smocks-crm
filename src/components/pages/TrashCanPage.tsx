@@ -14,7 +14,7 @@ import type { Job, Customer, AppSettings } from "../../types";
 import { supabase } from "../../lib/supabase";
 import { deleteByIds } from "../../lib/dbBulk";
 import { twilioSend, logOutboundSmsToInbox, sendEmail } from "../../lib/messaging";
-import { chargeSavedPaymentMethod } from "../../lib/stripe";
+import { chargeSavedPaymentMethod, matchStripeCards } from "../../lib/stripe";
 import { Glass } from "../ui/Glass";
 import { GBtn } from "../ui/GBtn";
 import { GInput } from "../ui/GInput";
@@ -319,6 +319,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   const [routeMovedId, setRouteMovedId] = useState<string | null>(null);
   const [routeDragIdx, setRouteDragIdx] = useState<number | null>(null);
   const [routeMapOpen, setRouteMapOpen] = useState(true);
+  const [cardLink, setCardLink] = useState<any>(null);
+  const [cardLinkBusy, setCardLinkBusy] = useState(false);
   const routeLunch = { lunchMinutes: Number((settings as any)?.routeLunchMinutes) || 0, lunchEarliestMinutes: 240 };
   // Locked stops (by customer, so a lock carries to every repeat visit).
   const routeLocks: Record<string, boolean> = (settings as any)?.trashRouteLocks || {};
@@ -1429,6 +1431,19 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
           it paid (lib/autoCharge.ts). Off by default. */}
       {(() => {
         const withCard = (trashCanCustomers as any[]).filter(c => c.stripeCustomerId && c.savedPaymentMethodId);
+        const linkCards = async (apply: boolean) => {
+          setCardLinkBusy(true);
+          try {
+            const r = await matchStripeCards((trashCanCustomers as any[]).map(c => c.id), apply);
+            setCardLink(r);
+            if (apply) {
+              const saved = r.results.filter(x => x.status === "match" && x.saved);
+              setCustomers?.((prev: any[]) => prev.map(c => { const m = saved.find(x => x.customerId === c.id); return m ? { ...c, stripeCustomerId: m.stripeCustomerId, savedPaymentMethodId: m.paymentMethodId, savedPaymentMethodLabel: m.label } : c; }));
+              toast?.(`Linked ${saved.length} saved card${saved.length !== 1 ? "s" : ""} from Stripe ✓`, "green");
+            }
+          } catch (e: any) { toast?.("Couldn't check Stripe — " + (e?.message || "unknown error"), "red"); }
+          finally { setCardLinkBusy(false); }
+        };
         const without = (trashCanCustomers as any[]).filter(c => !(c.stripeCustomerId && c.savedPaymentMethodId));
         const on = (settings as any)?.trashAutoCharge === true;
         return <Glass className="p-4 space-y-2" data-trash-autocharge>
@@ -1439,6 +1454,22 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
               <span className="block text-white/55 mt-0.5">Tapping Finish job charges that stop's price to the customer's saved card and marks it paid, with a receipt text. No invoice. If a card is declined, the stop is marked unpaid with a "Card failed" tag.</span></span>
           </label>
           {!(settings as any)?.stripePublishableKey && <div className="text-[11px] text-yellow-300">Stripe isn't connected yet (Settings → Integrations), so nothing can be charged.</div>}
+          {(settings as any)?.stripePublishableKey && withCard.length < trashCanCustomers.length && (
+            <div className="space-y-2" data-link-cards>
+              <GBtn variant="ghost" className="!text-xs" disabled={cardLinkBusy} onClick={() => linkCards(false)} data-link-cards-check>{cardLinkBusy ? "Checking Stripe…" : "Find their saved cards in Stripe"}</GBtn>
+              {cardLink && (() => {
+                const found = cardLink.results.filter((x: any) => x.status === "match");
+                const missing = cardLink.results.filter((x: any) => x.status === "no_stripe_customer" || x.status === "no_card" || x.status === "ambiguous");
+                const by: Record<string, string> = { email: "same email", phone: "same phone", name: "same name", "already linked to Stripe": "already linked" };
+                return <div className="rounded-xl border border-white/10 bg-black/30 p-2.5 space-y-1.5 text-[11px]" data-link-cards-result>
+                  <div className="text-white/70">Found a saved card for {found.length} customer{found.length !== 1 ? "s" : ""} (checked {cardLink.stripeCustomers} Stripe customers).</div>
+                  <div className="max-h-40 overflow-y-auto space-y-0.5">{found.map((x: any) => <div key={x.customerId} className="text-white/60">{x.saved ? "✓ " : ""}{x.name} — {x.label}{x.exp ? ` (exp ${x.exp})` : ""} · {by[x.matchedBy] || x.matchedBy}</div>)}</div>
+                  {missing.length > 0 && <div className="text-yellow-300/80">No card found for: {missing.map((x: any) => x.name + (x.status === "ambiguous" ? " (two Stripe customers with that name)" : "")).join(", ")}</div>}
+                  {found.some((x: any) => !x.saved) && <GBtn className="!text-xs" disabled={cardLinkBusy} onClick={() => linkCards(true)} data-link-cards-apply>Link {found.filter((x: any) => !x.saved).length} card{found.filter((x: any) => !x.saved).length !== 1 ? "s" : ""}</GBtn>}
+                </div>;
+              })()}
+            </div>
+          )}
           <div className="text-[11px] text-white/50">{withCard.length} of {trashCanCustomers.length} trash can customers have a card saved{on ? " and will be charged" : ""}.{without.length > 0 ? ` No card yet: ${without.slice(0, 8).map((c: any) => `${c.firstName} ${c.lastName}`.trim()).join(", ")}${without.length > 8 ? ` and ${without.length - 8} more` : ""} — save a card on the customer to include them.` : ""}</div>
         </Glass>;
       })()}

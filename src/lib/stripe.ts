@@ -315,6 +315,11 @@ export const chargeSavedPaymentMethod = async (
 ): Promise<StripePaymentIntent> =>
   stripeAction("charge_saved_payment_method", { customerId, paymentMethodId, amountCents, currency, description, invoiceId, ownerId });
 
+// Owner request: link CRM customers to the cards already saved in Stripe
+// (stripe-action.ts match_stripe_cards). apply=false only previews.
+export const matchStripeCards = async (customerIds: string[], apply: boolean): Promise<{ stripeCustomers: number; results: Array<{ customerId: string; name: string; status: string; matchedBy?: string; stripeCustomerId?: string; paymentMethodId?: string; label?: string; exp?: string; saved?: boolean }> }> =>
+  stripeAction("match_stripe_cards", { customerIds, apply });
+
 // amountCents omitted = full refund; passed = a real partial refund of
 // exactly that amount.
 export const refundPaymentIntent = async (paymentIntentId: string, amountCents?: number): Promise<{ id: string; amount: number }> => {

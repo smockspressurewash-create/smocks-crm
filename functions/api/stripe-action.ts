@@ -398,6 +398,85 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       return json({ customers: customersOut, hasMore: !!custRes.has_more });
     }
 
+    // OWNER REQUEST (2026-12-03): trash can customers' cards are saved in
+    // Stripe, but no CRM customer was linked to them, so "charge the card on
+    // file when a stop is finished" had nothing to charge. This finds each
+    // CRM customer's Stripe customer (same email, else same phone, else the
+    // same full name when only one Stripe customer has it) and their saved
+    // card (the default card, else the newest). With apply: true it saves
+    // the link (stripeCustomerId + savedPaymentMethodId) on those customers.
+    // A customer already linked to a card is left alone; a name that matches
+    // two Stripe customers with cards is skipped and listed. Owner/manager only.
+    if (action === "match_stripe_cards") {
+      const serviceRoleKey = context.env.SUPABASE_SERVICE_ROLE_KEY;
+      const accessToken = (context.request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      const caller = serviceRoleKey ? await resolveCallerIsOwnerOrManager(accessToken) : null;
+      const ownerId = caller?.ownerId || null;
+      if (!serviceRoleKey || !ownerId) return new Response(JSON.stringify({ error: "Only the business owner or a manager can link saved cards." }), { status: 403, headers: { "Content-Type": "application/json" } });
+      const acct = await getOwnerStripeAccount(ownerId, serviceRoleKey);
+      const secretKey = acct?.secretKey || platformSecretKey;
+      const stripeAccount = acct?.stripeAccountId;
+      if (!secretKey) return new Response(JSON.stringify({ error: "Stripe isn't configured for this business yet." }), { status: 500, headers: { "Content-Type": "application/json" } });
+      const sbH = { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` };
+      const onlyIds: string[] = Array.isArray(body.customerIds) ? body.customerIds.map(String).slice(0, 2000) : [];
+      const crmRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?owner_id=eq.${encodeURIComponent(ownerId)}&select=id,firstName,lastName,email,phone,stripeCustomerId,savedPaymentMethodId${onlyIds.length ? `&id=in.(${onlyIds.map(encodeURIComponent).join(",")})` : ""}&limit=5000`, { headers: sbH });
+      const crm: any[] = await crmRes.json().catch(() => []);
+      if (!Array.isArray(crm)) return new Response(JSON.stringify({ error: "Couldn't read customers." }), { status: 500, headers: { "Content-Type": "application/json" } });
+      const stripeCusts: any[] = [];
+      let after = "";
+      for (let i = 0; i < 30; i++) {
+        const page = await stripeFetch(secretKey, "GET", `customers?limit=100${after ? `&starting_after=${encodeURIComponent(after)}` : ""}`, undefined, stripeAccount);
+        stripeCusts.push(...(page.data || []));
+        if (!page.has_more || !page.data?.length) break;
+        after = page.data[page.data.length - 1].id;
+      }
+      const em = (s: any) => String(s || "").trim().toLowerCase();
+      const ph = (s: any) => String(s || "").replace(/\D/g, "").slice(-10);
+      const nm = (s: any) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
+      const cardsCache = new Map<string, any[]>();
+      const cardsOf = async (scId: string) => {
+        if (!cardsCache.has(scId)) {
+          const pm = await stripeFetch(secretKey, "GET", `payment_methods?customer=${encodeURIComponent(scId)}&type=card&limit=20`, undefined, stripeAccount).catch(() => ({ data: [] }));
+          cardsCache.set(scId, pm.data || []);
+        }
+        return cardsCache.get(scId)!;
+      };
+      const results: any[] = [];
+      for (const c of crm) {
+        const name = `${c.firstName || ""} ${c.lastName || ""}`.trim();
+        if (c.savedPaymentMethodId) { results.push({ customerId: c.id, name, status: "already_linked" }); continue; }
+        let pool = c.stripeCustomerId ? stripeCusts.filter(s => s.id === c.stripeCustomerId) : [];
+        let matchedBy = c.stripeCustomerId ? "already linked to Stripe" : "";
+        if (!pool.length && em(c.email)) { pool = stripeCusts.filter(s => em(s.email) === em(c.email)); matchedBy = "email"; }
+        if (!pool.length && ph(c.phone).length === 10) { pool = stripeCusts.filter(s => ph(s.phone) === ph(c.phone)); matchedBy = "phone"; }
+        if (!pool.length && nm(name)) { pool = stripeCusts.filter(s => nm(s.name) === nm(name)); matchedBy = "name"; }
+        if (!pool.length) { results.push({ customerId: c.id, name, status: "no_stripe_customer" }); continue; }
+        const withCards: { sc: any; card: any }[] = [];
+        for (const sc of pool.slice(0, 5)) {
+          const cards = await cardsOf(sc.id);
+          if (!cards.length) continue;
+          const def = sc.invoice_settings?.default_payment_method;
+          const card = cards.find((p: any) => p.id === def) || [...cards].sort((a: any, b: any) => (b.created || 0) - (a.created || 0))[0];
+          withCards.push({ sc, card });
+        }
+        if (!withCards.length) { results.push({ customerId: c.id, name, status: "no_card", matchedBy }); continue; }
+        if (withCards.length > 1 && matchedBy === "name") { results.push({ customerId: c.id, name, status: "ambiguous", matchedBy, count: withCards.length }); continue; }
+        const { sc, card } = withCards[0];
+        const label = `${String(card.card?.brand || "card").replace(/^./, (m: string) => m.toUpperCase())} •••• ${card.card?.last4 || ""}`.trim();
+        const row = { customerId: c.id, name, status: "match", matchedBy, stripeCustomerId: sc.id, paymentMethodId: card.id, label, exp: card.card ? `${card.card.exp_month}/${String(card.card.exp_year).slice(-2)}` : "" };
+        if (body.apply === true) {
+          const up = await fetch(`${SUPABASE_URL}/rest/v1/customers?id=eq.${encodeURIComponent(c.id)}&owner_id=eq.${encodeURIComponent(ownerId)}&savedPaymentMethodId=is.null`, {
+            method: "PATCH", headers: { ...sbH, "Content-Type": "application/json", Prefer: "return=representation" },
+            body: JSON.stringify({ stripeCustomerId: sc.id, savedPaymentMethodId: card.id, savedPaymentMethodLabel: label }),
+          });
+          const saved = up.ok ? await up.json().catch(() => []) : [];
+          (row as any).saved = Array.isArray(saved) && saved.length > 0;
+        }
+        results.push(row);
+      }
+      return json({ stripeCustomers: stripeCusts.length, results });
+    }
+
     // list_payment_methods / detach_payment_method — owner-CRM-only actions
     // exposing/manipulating a customer's stored cards. SECURITY FIX (audit
     // finding) — was gated only by "same tenant" (resolveCallerOwnerId), so
