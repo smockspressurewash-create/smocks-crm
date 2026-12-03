@@ -7,7 +7,7 @@
 // (see lib/utils.ts's buildOptimizedRoute), and the public signup link.
 import React, { useState, useEffect } from "react";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
-import { fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch } from "../../lib/utils";
+import { fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
 import { jobTaxSplit, taxOf, tolerantJobWrite } from "../../lib/jobWrite";
 import type { Job, Customer, AppSettings } from "../../types";
@@ -686,6 +686,29 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     return true;
   };
 
+  // Owner request (2026-12-03): move a whole day's stops to another date for
+  // one time only. Each moved stop keeps its usual cycle, so its next visit is
+  // still counted from the original date.
+  const moveDayOnce = async (date: string, stops: { job: any; projected?: boolean }[]) => {
+    const jobsToMove = stops.filter(s => !s.projected && s.job.status === "scheduled").map(s => s.job);
+    if (jobsToMove.length === 0) { toast?.("Nothing to move — these are repeat visits or already done.", "yellow"); return; }
+    const d0 = new Date(date + "T12:00:00"); d0.setDate(d0.getDate() + 7);
+    const suggested = d0.toISOString().slice(0, 10);
+    const to = window.prompt(`Move ${jobsToMove.length} stop${jobsToMove.length !== 1 ? "s" : ""} from ${dayLabel(date)} to which date? (YYYY-MM-DD)\n\nOne time only: their next visits stay on the usual cycle.`, suggested);
+    if (!to) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(to.trim())) { toast?.("Use a date like 2026-12-11", "yellow"); return; }
+    const newDate = to.trim();
+    let moved = 0;
+    for (const j of jobsToMove) {
+      const anchor = usualCycleDate(j) || j.scheduledDate;
+      const tags = [...(Array.isArray(j.tags) ? j.tags : []).filter((t: any) => !(typeof t === "string" && t.startsWith(USUAL_CYCLE_TAG))), USUAL_CYCLE_TAG + anchor];
+      if (await patchJobs([j.id], { scheduledDate: newDate, tags, ...repeatDayPatch(j, newDate) })) moved++;
+    }
+    toast?.(`Moved ${moved} of ${jobsToMove.length} stops to ${dayLabel(newDate)} ✓ — use "Text these customers" on that day to let them know.`, moved === jobsToMove.length ? "green" : "yellow");
+    calendarCheckSoon();
+    setRoute(null);
+  };
+
   const saveEditJob = async () => {
     if (!editingJob) return;
     if (!editForm.scheduledDate) { toast?.("Pick a date", "yellow"); return; }
@@ -1055,6 +1078,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                     </div>
                     <div className="flex gap-1.5 flex-wrap">
                       <GBtn variant="ghost" onClick={() => openSchedText("Text " + dayLabel(date) + " customers", stops.map(s => ({ job: s.job, date })))} className="!text-xs" data-sched-text-day><Send size={12} className="inline mr-1" />Text these customers</GBtn>
+                      {!projected && <GBtn variant="ghost" onClick={() => moveDayOnce(date, stops)} className="!text-xs" data-move-day title="Move this day's stops to another date, one time only"><Calendar size={12} className="inline mr-1" />Move day (one time)</GBtn>}
                       <GBtn variant="ghost" onClick={() => buildRoute("saved")} disabled={routeBuilding} className="!text-xs" data-route-edit><MapPin size={12} className="inline mr-1" />Edit order / map</GBtn>
                       {<GBtn onClick={() => buildRoute("optimize")} disabled={routeBuilding} className="!text-xs" data-route-optimize><RouteIcon size={12} className="inline mr-1" />{routeBuilding ? "Finding addresses…" : "Optimize this day"}</GBtn>}
                     </div>

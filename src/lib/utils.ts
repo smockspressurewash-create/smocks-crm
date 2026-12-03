@@ -739,7 +739,25 @@ export const repeatDayPatch = (j: any, date: string): { recurringWeekdays?: numb
   return j.recurringWeekdays[0] === wd ? {} : { recurringWeekdays: [wd] };
 };
 
-export const computeNextRecurringDate = (job: { recurringMode?: string; recurringFreq?: string; recurringInterval?: number; recurringWeekdays?: number[]; scheduledDate?: string }, fromDateStr?: string): string => {
+// One-time move (owner request 2026-12-03): a visit moved to another day for
+// one time only carries the tag "usual-cycle:<original date>". Its repeats
+// keep counting from that original date, so the move doesn't shift every
+// later visit. Without the tag nothing changes.
+export const USUAL_CYCLE_TAG = "usual-cycle:";
+export const usualCycleDate = (job: any): string => {
+  const t = (Array.isArray(job?.tags) ? job.tags : []).find((x: any) => typeof x === "string" && x.startsWith(USUAL_CYCLE_TAG));
+  const d = t ? t.slice(USUAL_CYCLE_TAG.length) : "";
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : "";
+};
+export const computeNextRecurringDate = (job: { recurringMode?: string; recurringFreq?: string; recurringInterval?: number; recurringWeekdays?: number[]; scheduledDate?: string; tags?: any }, fromDateStr?: string): string => {
+  const from = fromDateStr || job.scheduledDate || today();
+  const anchor = usualCycleDate(job);
+  if (!anchor || anchor >= from) return nextRecurringDateRaw(job, from);
+  let d = anchor;
+  for (let i = 0; i < 400 && d <= from; i++) { const n = nextRecurringDateRaw(job, d); if (n <= d) return nextRecurringDateRaw(job, from); d = n; }
+  return d > from ? d : nextRecurringDateRaw(job, from);
+};
+const nextRecurringDateRaw = (job: { recurringMode?: string; recurringFreq?: string; recurringInterval?: number; recurringWeekdays?: number[]; scheduledDate?: string }, fromDateStr?: string): string => {
   const from = new Date((fromDateStr || job.scheduledDate || today()) + "T12:00:00");
   const mode = job.recurringMode || "preset";
   if (mode === "weekdays" && Array.isArray(job.recurringWeekdays) && job.recurringWeekdays.length > 0) {

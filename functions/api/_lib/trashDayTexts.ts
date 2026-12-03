@@ -27,7 +27,17 @@ const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
 // Same rules as src/lib/utils.ts computeNextRecurringDate (that file can't be
 // imported here: it pulls in the browser Supabase client).
+// A visit moved for one time only carries "usual-cycle:<original date>";
+// its repeats keep counting from that date (see src/lib/utils.ts).
 export const nextRepeatDate = (job: any, fromDateStr: string): string => {
+  const t = (Array.isArray(job?.tags) ? job.tags : []).find((x: any) => typeof x === "string" && x.startsWith("usual-cycle:"));
+  const anchor = t && /^\d{4}-\d{2}-\d{2}$/.test(t.slice(12)) ? t.slice(12) : "";
+  if (!anchor || anchor >= fromDateStr) return nextRepeatDateRaw(job, fromDateStr);
+  let d = anchor;
+  for (let i = 0; i < 400 && d <= fromDateStr; i++) { const n = nextRepeatDateRaw(job, d); if (n <= d) return nextRepeatDateRaw(job, fromDateStr); d = n; }
+  return d > fromDateStr ? d : nextRepeatDateRaw(job, fromDateStr);
+};
+const nextRepeatDateRaw = (job: any, fromDateStr: string): string => {
   const from = new Date(fromDateStr + "T12:00:00Z");
   const mode = job.recurringMode || "preset";
   const add = (days: number) => { const d = new Date(from); d.setUTCDate(d.getUTCDate() + days); return ymd(d); };
