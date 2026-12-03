@@ -21,7 +21,7 @@ import {
   Tooltip, ResponsiveContainer, Area, AreaChart, LineChart, Line,
   ComposedChart, Legend
 } from "recharts";
-import { fmt, uid, today, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, mediaSrc } from "../../lib/utils";
+import { isTrashOnlyCustomer, fmt, uid, today, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, mediaSrc } from "../../lib/utils";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { twilioSend, sendEmail } from "../../lib/messaging";
 import { seedWeather } from "../../lib/weather";
@@ -74,6 +74,8 @@ const CD_POST_DEFAULTS = [
 
 export function CustomerDetail({ customer: c, onClose, onDelete, onEdit, estimates = [], jobs = [], employees = [], timeline = {}, setTimeline = (..._args: any[]) => {}, settings = {} as any, toast = (..._args: any[]) => {}, setCustomers = (..._args: any[]) => {}, onOpenEstimate = (_id: string, _label?: string) => {} }) {
   const [tab, setTab] = useState("info");
+  // Trash can only customers: hide gate code and dog (curbside; owner request 2026-12-03).
+  const trashOnly = isTrashOnlyCustomer(c?.id, jobs);
   const [note, setNote] = useState("");
   const [noteType, setNoteType] = useState("note");
   // FIX 11 — past-jobs rows were plain, unclickable divs (address/date/amount/
@@ -476,12 +478,12 @@ export function CustomerDetail({ customer: c, onClose, onDelete, onEdit, estimat
             </div>
           </div>
 
-          {(c.gateCode || c.hasDog || c.sensitivePlants) && (
+          {((!trashOnly && (c.gateCode || c.hasDog)) || c.sensitivePlants) && (
             <div className="mt-4 pt-3 border-t border-red-900/30">
               <div className="text-[10px] text-white/40 uppercase tracking-wider mb-2">Property Notes</div>
               <div className="space-y-1.5 text-xs">
-                {c.gateCode && <div className="flex items-center gap-2"><span className="text-white/50">🔒 Gate code:</span><span className="font-mono text-white">{c.gateCode}</span></div>}
-                {c.hasDog && <div className="flex items-center gap-2"><span className="text-white/50">🐕 Dog:</span><span>{c.dogName || "unnamed"}</span></div>}
+                {!trashOnly && c.gateCode && <div className="flex items-center gap-2"><span className="text-white/50">🔒 Gate code:</span><span className="font-mono text-white">{c.gateCode}</span></div>}
+                {!trashOnly && c.hasDog && <div className="flex items-center gap-2"><span className="text-white/50">🐕 Dog:</span><span>{c.dogName || "unnamed"}</span></div>}
                 {c.sensitivePlants && <div className="flex items-center gap-2"><span className="text-white/50">🌿 Plants:</span><span>{c.sensitivePlants}</span></div>}
               </div>
             </div>
@@ -537,12 +539,12 @@ export function CustomerDetail({ customer: c, onClose, onDelete, onEdit, estimat
                   : c.address && <div><div className="text-[10px] text-white/40">Square Footage</div>
                     <a href={"https://www.phila.gov/property/#/" + encodeURIComponent(c.address || "")} target="_blank" rel="noopener noreferrer" className="text-[10px] text-blue-400 hover:text-blue-300">Lookup from satellite →</a>
                   </div>}
-                {c.gateCode && <div><div className="text-[10px] text-white/40">Gate Code</div><div className="font-mono font-bold text-yellow-300">🔒 {c.gateCode}</div></div>}
+                {!trashOnly && c.gateCode && <div><div className="text-[10px] text-white/40">Gate Code</div><div className="font-mono font-bold text-yellow-300">🔒 {c.gateCode}</div></div>}
                 {(c as any).birthday && <div><div className="text-[10px] text-white/40">Birthday</div><div className="font-semibold">🎂 {(() => { const m = String((c as any).birthday).match(/(\d{2})-(\d{2})$/); return m ? new Date(2000, Number(m[1]) - 1, Number(m[2])).toLocaleDateString("en-US", { month: "long", day: "numeric" }) : (c as any).birthday; })()}</div></div>}
-                {c.hasDog && <div><div className="text-[10px] text-white/40">Dog on Property</div><div className="font-semibold">🐕 {c.dogName || "Yes"}</div></div>}
+                {!trashOnly && c.hasDog && <div><div className="text-[10px] text-white/40">Dog on Property</div><div className="font-semibold">🐕 {c.dogName || "Yes"}</div></div>}
                 {c.sensitivePlants && <div className="col-span-2"><div className="text-[10px] text-white/40">Sensitive Plants</div><div className="text-white/80">🌿 {c.sensitivePlants}</div></div>}
                 {c.propertyNotes && <div className="col-span-2"><div className="text-[10px] text-white/40">Notes</div><div className="text-white/70">{c.propertyNotes}</div></div>}
-                {!c.sqFootage && !c.gateCode && !c.hasDog && !c.sensitivePlants && <div className="col-span-2 text-white/40 text-xs">No property notes — edit customer to add</div>}
+                {!c.sqFootage && (trashOnly || (!c.gateCode && !c.hasDog)) && !c.sensitivePlants && <div className="col-span-2 text-white/40 text-xs">No property notes — edit customer to add</div>}
               </div>
             </Glass>
             {/* Payment Methods — owner-side view of the customer's saved

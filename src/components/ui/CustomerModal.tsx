@@ -44,7 +44,7 @@ import { PageFade } from "./PageFade";
 import { TimeframeSelector } from "./TimeframeSelector";
 import { AddressAutocomplete } from "./AddressAutocomplete";
 
-export function CustomerModal({ open, onClose, data, onSave, mapsKey = "", customers = [] }: { open?: any; onClose?: any; data?: any; onSave?: any; mapsKey?: string; customers?: any[] }) {
+export function CustomerModal({ open, onClose, data, onSave, mapsKey = "", customers = [], trashOnly = false }: { open?: any; onClose?: any; data?: any; onSave?: any; mapsKey?: string; customers?: any[]; trashOnly?: boolean }) {
   const blank = { firstName: "", lastName: "", email: "", phone: "", address: "", notes: "", gateCode: "", hasDog: false, dogName: "", sensitivePlants: "", leadSource: "", tags: [], folder: "", sqFootage: "", propertyNotes: "", customFields: [], addresses: [] as CustomerAddress[] };
   const [addAddr, setAddAddr] = useState(false);
   const [addrForm, setAddrForm] = useState<CustomerAddress>({ id: "", label: "", street: "", city: "", state: "", zip: "", propertyType: "residential", sqFootage: undefined, notes: "" });
@@ -143,17 +143,18 @@ export function CustomerModal({ open, onClose, data, onSave, mapsKey = "", custo
         <div className="pt-3 border-t border-red-900/20">
           <div className="text-xs text-white/60 uppercase tracking-wider mb-2 flex items-center gap-1">🏠 Property Notes</div>
           <div className="grid grid-cols-2 gap-3">
-            <div><label className="text-xs text-white/60 mb-1 block">Gate Code</label><GInput value={f.gateCode} onChange={e => setF({ ...f, gateCode: e.target.value })} placeholder="1234" /></div>
+            {/* Trash can customers: no gate code or dog questions (curbside). */}
+            {!trashOnly && <div><label className="text-xs text-white/60 mb-1 block">Gate Code</label><GInput value={f.gateCode} onChange={e => setF({ ...f, gateCode: e.target.value })} placeholder="1234" /></div>}
             <div><label className="text-xs text-white/60 mb-1 block">Sq Footage (est.)</label><GInput type="number" value={f.sqFootage || ""} onChange={e => setF({ ...f, sqFootage: e.target.value })} placeholder="2400" /></div>
           </div>
           <div className="grid grid-cols-2 gap-3 mt-3">
-            <div>
+            {!trashOnly && <div>
               <label className="text-xs text-white/60 mb-1 block">Dog on property?</label>
               <div className="flex gap-2">
                 <label className="flex items-center gap-1.5 text-sm"><input type="checkbox" checked={f.hasDog} onChange={e => setF({ ...f, hasDog: e.target.checked })} className="w-4 h-4 accent-red-600" />Yes</label>
                 {f.hasDog && <GInput value={f.dogName} onChange={e => setF({ ...f, dogName: e.target.value })} placeholder="Dog name" className="!py-1.5 !text-sm flex-1" />}
               </div>
-            </div>
+            </div>}
             <div><label className="text-xs text-white/60 mb-1 block">Sensitive plants</label><GInput value={f.sensitivePlants} onChange={e => setF({ ...f, sensitivePlants: e.target.value })} placeholder="Hydrangeas front porch..." /></div>
           </div>
           <div className="mt-3"><label className="text-xs text-white/60 mb-1 block">Property notes</label><GTxt rows={2} value={f.propertyNotes || ""} onChange={e => setF({ ...f, propertyNotes: e.target.value })} placeholder="Parking, access notes, special instructions..." /></div>
