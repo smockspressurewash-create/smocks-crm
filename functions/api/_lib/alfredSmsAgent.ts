@@ -41,6 +41,8 @@ import { COCKPIT_TOOLS, cockpitPrompt, cockpitSender, cockpitSenderFor, runCockp
 import { recGet, recList, recPut, OWNER_RECORDS_MISSING } from "./ownerRecords";
 import { runBulkSendBatch, markDraftSending } from "./bulkTextSend";
 import { searchCustomers as auditSearch, findDuplicateCustomers, customersMissingInfo, filterCustomers } from "../../../src/lib/customerAudit";
+import { skipVisitPlan } from "../../../src/lib/skipVisit";
+import { customerAgentConfig, resolveCustomerPerms } from "../../../src/lib/alfredCustomerPerms";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 
@@ -1634,7 +1636,11 @@ const SMS_TOOL_CAPABILITY: Record<string, string> = {
   create_customer: "add_customers", attach_file_to_customer: "add_customers", update_customer: "add_customers",
   schedule_job: "schedule_jobs",
   reschedule_job: "modify_jobs", cancel_job: "modify_jobs", update_job_priority: "modify_jobs", add_checklist_item: "modify_jobs", attach_file_to_job: "modify_jobs",
-  assign_employee: "manage_crew", request_employee: "manage_crew", respond_to_job_request: "manage_crew", approve_customer_request: "manage_crew", decline_customer_request: "manage_crew",
+  assign_employee: "manage_crew", request_employee: "manage_crew", respond_to_job_request: "manage_crew",
+  // BUG FIX — approve/decline_customer_request used to sit under "Assign
+  // Crew", so turning that off also stopped Will from saying yes/no to a
+  // customer's reschedule over text. They're Will's own decision, not
+  // Alfred acting on its own, so no capability switch blocks them.
   create_estimate: "create_quotes", create_invoice: "create_quotes", mark_invoice_paid: "create_quotes", set_estimate_deposit: "create_quotes",
   send_estimate: "send_quotes", send_invoice: "send_quotes",
   notify_all_customers: "mass_messaging", prepare_bulk_text: "mass_messaging", send_bulk_text: "mass_messaging", set_birthday_offer: "mass_messaging",
@@ -2973,12 +2979,20 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
           const row = rows[0];
           if (row?.owner_id) {
             const patch: Record<string, unknown> = { ...row.data };
-            if (input.autoApproveReschedules !== undefined) patch.alfredAutoApproveReschedules = !!input.autoApproveReschedules;
-            if (input.autoApproveInvoiceSends !== undefined) patch.alfredAutoApproveInvoiceSends = !!input.autoApproveInvoiceSends;
-            await fetch(`${SUPABASE_URL}/rest/v1/app_settings?owner_id=eq.${encodeURIComponent(row.owner_id)}`, {
-              method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" },
+            // Keep Settings → Alfred for customers in step, which is what the
+            // customer agent actually reads now.
+            const perms = resolveCustomerPerms(row.data);
+            if (input.autoApproveReschedules !== undefined) { patch.alfredAutoApproveReschedules = !!input.autoApproveReschedules; perms.reschedule = input.autoApproveReschedules ? "auto" : "ask"; }
+            if (input.autoApproveInvoiceSends !== undefined) { patch.alfredAutoApproveInvoiceSends = !!input.autoApproveInvoiceSends; perms.invoices = input.autoApproveInvoiceSends ? "auto" : "ask"; }
+            patch.alfredCustomerAgent = { ...customerAgentConfig(row.data), perms };
+            // BUG FIX — this write was never checked, so Alfred said "got it,
+            // from now on…" even when the setting didn't save.
+            const res = await fetch(`${SUPABASE_URL}/rest/v1/app_settings?owner_id=eq.${encodeURIComponent(row.owner_id)}`, {
+              method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=representation" },
               body: JSON.stringify({ data: patch }),
             });
+            const saved = res.ok ? await res.json().catch(() => []) : [];
+            if (!Array.isArray(saved) || saved.length === 0) return { error: "Saved the note, but couldn't change the setting — " + (res.ok ? "no settings row updated" : `HTTP ${res.status}`) + ". Ask the owner to set it in Settings → Alfred for customers." };
           }
         }
         return { success: true, saved: input.instruction };
@@ -3207,7 +3221,11 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         return { success: true, status: input.approve ? "approved" : "denied" };
       }
       case "list_pending_customer_requests": {
-        const rows = await sbGet(ctx, `alfred_pending_actions?status=eq.pending&select=id,customer_id,job_id,kind,proposed,created_at${ownerScope(ctx)}&order=created_at.desc&limit=25`);
+        // BUG FIX — also listed "ask first" action approvals (kind
+        // action_confirmation, no customer), which then showed as
+        // "Unknown" customer requests and could be "approved" here without
+        // ever running.
+        const rows = await sbGet(ctx, `alfred_pending_actions?status=eq.pending&kind=neq.action_confirmation&select=id,customer_id,job_id,kind,proposed,created_at${ownerScope(ctx)}&order=created_at.desc&limit=25`);
         if (rows.length === 0) return { success: true, requests: [], summary: "Nothing pending." };
         const customerIds = rows.map((r: any) => r.customer_id);
         const customers = await sbGet(ctx, `customers?id=in.(${customerIds.map(encodeURIComponent).join(",")})&select=id,firstName,lastName`);
@@ -3221,38 +3239,60 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
       }
       case "approve_customer_request": {
         if (!input.requestId) return { error: "requestId required" };
-        const row = (await sbGet(ctx, `alfred_pending_actions?id=eq.${encodeURIComponent(input.requestId)}&select=id,customer_id,job_id,kind,proposed,customer_phone,status`))[0];
+        const row = (await sbGet(ctx, `alfred_pending_actions?id=eq.${encodeURIComponent(input.requestId)}&select=id,customer_id,job_id,kind,proposed,customer_phone,status${ownerScope(ctx)}`))[0];
         if (!row) return { error: "Request not found." };
         if (row.status !== "pending") return { error: `That request was already ${row.status}.` };
+        if (row.kind === "action_confirmation") return { error: "That's an action approval — use approve_pending_action." };
+        const custRow = (await sbGet(ctx, `customers?id=eq.${encodeURIComponent(row.customer_id)}&select=firstName,lastName,phone`))[0];
+        const toPhone = row.customer_phone || custRow?.phone;
+        let confirmMsg = "";
+        // Every change below checks that a row really changed before the
+        // customer is told it's done (an RLS-filtered PATCH "succeeds" with
+        // zero rows).
         if (row.kind === "reschedule") {
           const patch: Record<string, unknown> = { scheduledDate: row.proposed.toDate };
           if (row.proposed.toTime) patch.scheduledTime = row.proposed.toTime;
-          const res = await fetch(`${SUPABASE_URL}/rest/v1/jobs?id=eq.${encodeURIComponent(row.job_id)}`, {
-            method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" }, body: JSON.stringify(patch),
-          });
-          if (!res.ok) return { error: "Couldn't move the job — " + (await res.text().catch(() => "")).slice(0, 200) };
+          const res = await sbWrite(ctx, `jobs?id=eq.${encodeURIComponent(row.job_id)}${ownerScope(ctx)}`, "PATCH", patch);
+          if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) return { error: "Couldn't move the job — " + (res.error || "it may have been deleted") };
+          confirmMsg = `Hi ${custRow?.firstName || ""}, you're all set — we've moved your appointment to ${row.proposed.toDate}${row.proposed.toTime ? " at " + row.proposed.toTime : ""}. See you then!`;
+        } else if (row.kind === "skip") {
+          const job = (await sbGet(ctx, `jobs?id=eq.${encodeURIComponent(row.job_id)}&select=*${ownerScope(ctx)}`))[0];
+          if (!job) return { error: "That visit isn't on the schedule anymore." };
+          const plan = skipVisitPlan(job, row.proposed?.reason || "customer asked by text");
+          const res = await sbWrite(ctx, `jobs?id=eq.${encodeURIComponent(row.job_id)}${ownerScope(ctx)}`, "PATCH", plan.patch);
+          if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) return { error: "Couldn't skip the visit — " + (res.error || "it may have been deleted") };
+          confirmMsg = plan.nextDate
+            ? `Hi ${custRow?.firstName || ""}, no problem — we've skipped your ${job.scheduledDate} visit. Your next one is ${plan.nextDate}.`
+            : `Hi ${custRow?.firstName || ""}, no problem — your ${job.scheduledDate} visit is cancelled.`;
+        } else if (row.kind === "send_invoice") {
+          const inv = (await sbGet(ctx, `estimates?id=eq.${encodeURIComponent(row.proposed?.invoiceId || "")}&select=id,total,paidAt${ownerScope(ctx)}`))[0];
+          if (!inv) return { error: "That invoice isn't on file anymore." };
+          if (inv.paidAt && !(Number(row.proposed?.amount) > 0)) return { error: "That invoice is already paid." };
+          confirmMsg = `Hi ${custRow?.firstName || ""}, here's your invoice from ${ctx.companyName} for $${Number(row.proposed?.amount || inv.total || 0).toFixed(2)}. View and pay: ${ctx.origin}/#/estimate/${inv.id}`;
+        } else {
+          return { error: `Don't know how to approve a "${row.kind}" request — handle it in the app.` };
         }
-        await fetch(`${SUPABASE_URL}/rest/v1/alfred_pending_actions?id=eq.${encodeURIComponent(row.id)}`, {
-          method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" },
-          body: JSON.stringify({ status: "approved", resolved_at: new Date().toISOString() }),
-        });
-        const custRow = (await sbGet(ctx, `customers?id=eq.${encodeURIComponent(row.customer_id)}&select=firstName,lastName`))[0];
-        const confirmMsg = `Hi ${custRow?.firstName || ""}, you're all set — we've moved your appointment to ${row.proposed.toDate}${row.proposed.toTime ? " at " + row.proposed.toTime : ""}. See you then!`;
-        const smsRes = await sendSms(ctx, row.customer_phone, confirmMsg, false, { name: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), customerId: row.customer_id });
-        return { success: true, ...(smsRes.ok ? {} : { notifyWarning: smsRes.error }) };
+        const resolved = await sbWrite(ctx, `alfred_pending_actions?id=eq.${encodeURIComponent(row.id)}${ownerScope(ctx)}`, "PATCH", { status: "approved", resolved_at: new Date().toISOString() });
+        if (!resolved.ok) console.warn("[AlfredSms] couldn't mark request approved:", resolved.error);
+        const smsRes = toPhone ? await sendSms(ctx, toPhone, confirmMsg, false, { name: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), customerId: row.customer_id }) : { ok: false, error: "no phone on file" };
+        return { success: true, ...(smsRes.ok ? {} : { notifyWarning: "Done, but couldn't text the customer — " + smsRes.error }) };
       }
       case "decline_customer_request": {
         if (!input.requestId) return { error: "requestId required" };
-        const row = (await sbGet(ctx, `alfred_pending_actions?id=eq.${encodeURIComponent(input.requestId)}&select=id,customer_id,customer_phone,status`))[0];
+        const row = (await sbGet(ctx, `alfred_pending_actions?id=eq.${encodeURIComponent(input.requestId)}&select=id,customer_id,customer_phone,kind,status${ownerScope(ctx)}`))[0];
         if (!row) return { error: "Request not found." };
         if (row.status !== "pending") return { error: `That request was already ${row.status}.` };
-        await fetch(`${SUPABASE_URL}/rest/v1/alfred_pending_actions?id=eq.${encodeURIComponent(row.id)}`, {
-          method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" },
-          body: JSON.stringify({ status: "declined", resolved_at: new Date().toISOString() }),
-        });
-        const custRow = (await sbGet(ctx, `customers?id=eq.${encodeURIComponent(row.customer_id)}&select=firstName,lastName`))[0];
-        const declineMsg = `Hi ${custRow?.firstName || ""}, unfortunately that time doesn't work${input.reason ? ` (${input.reason})` : ""} — give us a call/text and we'll find something that does.`;
-        const smsRes = await sendSms(ctx, row.customer_phone, declineMsg, false, { name: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), customerId: row.customer_id });
+        const resolved = await sbWrite(ctx, `alfred_pending_actions?id=eq.${encodeURIComponent(row.id)}${ownerScope(ctx)}`, "PATCH", { status: "declined", resolved_at: new Date().toISOString() });
+        if (!resolved.ok || !Array.isArray(resolved.data) || resolved.data.length === 0) return { error: "Couldn't mark it declined — " + (resolved.error || "not found") };
+        const custRow = (await sbGet(ctx, `customers?id=eq.${encodeURIComponent(row.customer_id)}&select=firstName,lastName,phone`))[0];
+        const why = input.reason ? ` (${input.reason})` : "";
+        const declineMsg = row.kind === "send_invoice"
+          ? `Hi ${custRow?.firstName || ""}, Will is going to follow up with you about your bill personally${why}.`
+          : row.kind === "skip"
+            ? `Hi ${custRow?.firstName || ""}, we weren't able to skip that visit${why} — give us a call/text and we'll sort it out.`
+            : `Hi ${custRow?.firstName || ""}, unfortunately that time doesn't work${why} — give us a call/text and we'll find something that does.`;
+        const toPhone = row.customer_phone || custRow?.phone;
+        const smsRes = toPhone ? await sendSms(ctx, toPhone, declineMsg, false, { name: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), customerId: row.customer_id }) : { ok: false, error: "no phone on file" };
         return { success: true, ...(smsRes.ok ? {} : { notifyWarning: smsRes.error }) };
       }
       case "list_pending_approvals": {
@@ -3502,7 +3542,7 @@ CONVERSATION MEMORY — this matters, get it right: every one of the owner's own
 
 FOLLOWING UP LATER: you are not limited to replying only in this exact moment. If a task naturally needs a check-in later (e.g. "did the crew actually show up", "nudge me if Mike hasn't replied by 3", "nudge me if [job] isn't marked done by tonight"), use set_reminder to text yourself — meaning the owner — back at that time, resolving any relative time ("in 20 min", "by 3pm", "tonight") into an exact ISO datetime using the current date/time above. This is a real scheduled text, not just a note — use it whenever the owner asks to be followed up with, checked on, or reminded about something, even mid-conversation. For a standing "from now on, every day at X..." request, pass recurring: "daily" (or "weekly") on the same tool — it repeats indefinitely, not just once.
 
-CUSTOMER REQUESTS AWAITING YOU: some customers have Alfred auto-response turned on for texting directly with them — when one of them asks to reschedule, that Alfred (a separate, more restricted agent) proposes it to YOU here rather than committing to anything itself, and texts you the details. If the owner replies "yes"/"sure"/"that works" (or similar) without more context, and there's a recent proposal in this conversation, that's almost always what they're confirming — call list_pending_customer_requests to find it (don't assume which one from memory alone, always look it up) then approve_customer_request or decline_customer_request. These are the ONLY customer-initiated actions that need the owner's yes/no this way — everything else that customer-facing agent handles (pricing questions, appointment status) it answers on its own without involving you.
+CUSTOMER REQUESTS AWAITING YOU: some customers have Alfred auto-response turned on for texting directly with them — when one of them asks to reschedule, that Alfred (a separate, more restricted agent) proposes it to YOU here rather than committing to anything itself, and texts you the details. If the owner replies "yes"/"sure"/"that works" (or similar) without more context, and there's a recent proposal in this conversation, that's almost always what they're confirming — call list_pending_customer_requests to find it (don't assume which one from memory alone, always look it up) then approve_customer_request or decline_customer_request. The customer agent can also ask you to approve skipping/cancelling a visit (kind "skip") or texting a customer their pay link (kind "send_invoice") — same approve/decline tools. What it may do on its own is set in Settings → Alfred for customers.
 
 CUSTOMER FILES AND CARDS: "do we have the file/paperwork for X" or "what's on file for X" → get_customer_documents. "Text me the [file] for X" → get_customer_documents first if you don't already know the exact name, then text_me_document — this sends a REAL MMS attachment straight to the owner's own phone, not a description of the file. "What's the card info for X" / "do they have a card on file" → get_customer_card_info — this ONLY ever returns brand + last 4 digits (e.g. "Visa ····4242"); the full card number is never stored anywhere in this app and cannot be retrieved by you or anyone else, so never imply you could get more than that.
 

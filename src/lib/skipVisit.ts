@@ -6,12 +6,19 @@
 // date (keeping its time, so the saved route order stays), and the skip is
 // noted on the job. A one-time job is cancelled. Nothing is charged, and the
 // Google Calendar event follows on its own (lib/calendarSync.ts).
-import { computeNextRecurringDate, localDateStr } from "./utils";
+// Imports only ./recurrence (no app code) so the server's customer Alfred
+// can skip a visit by the same rule.
+import { computeNextRecurringDate } from "./recurrence";
+
+const localDateStr = (): string => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
 
 export interface SkipPlan { patch: Record<string, any>; nextDate: string | null; label: string }
 
-export function skipVisitPlan(job: any, reason = "customer cancelled"): SkipPlan {
-  const day = localDateStr();
+export function skipVisitPlan(job: any, reason = "customer cancelled", todayYmd?: string): SkipPlan {
+  const day = todayYmd || localDateStr();
   const from = String(job?.scheduledDate || day).slice(0, 10);
   const note = (text: string) => [...(Array.isArray(job?.commLog) ? job.commLog : []), { id: `skip-${Date.now()}`, type: "note", date: day, note: text }];
   if (job?.isRecurring) {

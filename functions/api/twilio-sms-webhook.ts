@@ -36,6 +36,7 @@ import { transcribeAudioBuffer, TRANSCRIBE_SETUP_HELP } from "./_lib/transcribe"
 import { runAlfredSmsAgent, sendAlfredSms } from "./_lib/alfredSmsAgent";
 import { cockpitSender, cockpitSenderFor } from "./_lib/cockpitBridge";
 import { runAlfredCustomerAgent } from "./_lib/alfredCustomerAgent";
+import { resolveCustomerPerms, customerAgentConfig, type AlfredCustomerPerms } from "../../src/lib/alfredCustomerPerms";
 import { findActiveWatch, handleWatchedReply } from "./_lib/alfredReplyWatch";
 import { pushToOwnerDevices } from "./_lib/webPush";
 import { getOwnerSecrets } from "./_lib/ownerSecrets";
@@ -179,6 +180,11 @@ interface ResolvedOwnerSettings {
   // proactively in its system prompt, same pattern as alfredCapabilities.
   vacationMode?: { active: boolean; startDate?: string; endDate?: string; autonomyLevel?: string; checkInFrequency?: string; notes?: string };
   alfredAutonomyLevel?: string;
+  // Settings → Alfred for customers (src/lib/alfredCustomerPerms.ts).
+  // customerAgentEnabled false = Alfred answers no customer texts at all.
+  customerAgentEnabled: boolean;
+  customerPerms: AlfredCustomerPerms;
+  timeZone: string;
 }
 
 const shapeSettings = (row: any, data: any): ResolvedOwnerSettings => ({
@@ -242,6 +248,9 @@ const shapeSettings = (row: any, data: any): ResolvedOwnerSettings => ({
   alfredCapabilities: (data?.alfredCapabilities && typeof data.alfredCapabilities === "object") ? data.alfredCapabilities : {},
   vacationMode: (data?.vacationMode && typeof data.vacationMode === "object") ? data.vacationMode : undefined,
   alfredAutonomyLevel: data?.alfredAutonomyLevel || undefined,
+  customerAgentEnabled: customerAgentConfig(data).enabled !== false,
+  customerPerms: resolveCustomerPerms(data),
+  timeZone: typeof data?.timeZone === "string" && data.timeZone ? data.timeZone : "America/New_York",
 });
 
 const fetchAppSettings = async (env: Record<string, string>, toNumber: string): Promise<ResolvedOwnerSettings> => {
@@ -540,7 +549,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
     const isStop = STOP_WORDS.includes(body);
     const isStart = START_WORDS.includes(body);
     const resolved = await fetchAppSettings(context.env, params.To || "");
-    const { companyName, keyword, ownerId, myPhone, alfredExtraPhones, alfredExtraPhoneRoles, alfredSmsEnabled, modelPriority, activeModel, openaiKey, googleProviderToken, googleTokenExpiresAt, testModeEnabled, alfredAutoApproveReschedules, alfredPersonality, owmKey, weatherLocation, companyAddress, alfredVoiceReplies, myEmail, alfredCapabilities, vacationMode, alfredAutonomyLevel } = resolved;
+    const { companyName, keyword, ownerId, myPhone, alfredExtraPhones, alfredExtraPhoneRoles, alfredSmsEnabled, modelPriority, activeModel, openaiKey, googleProviderToken, googleTokenExpiresAt, testModeEnabled, alfredPersonality, owmKey, weatherLocation, companyAddress, alfredVoiceReplies, myEmail, alfredCapabilities, vacationMode, alfredAutonomyLevel, customerAgentEnabled, customerPerms, timeZone } = resolved;
     // BUG FIX (integration audit 2026-11-13) — when the number this text was
     // sent TO matches no business, ownerId was null and everything below ran
     // anyway: signature check skipped, customer search across every business,
@@ -938,9 +947,24 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
 
     // No normalized phone column to filter on server-side (formats vary:
     // "(717) 555-0100" vs "+17175550100") — fetch and match in JS.
-    let listRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?select=id,phone,firstName,lastName,smsOptInPending,alfredAutoRespond${ownerFilter}`, {
-      headers: authHeaders,
-    });
+    // BUG FIX — this read stopped at Supabase's 1,000-row page cap, so with
+    // 1,330 customers about 330 of them never matched their own phone
+    // number: their texts weren't linked to them, Alfred couldn't answer
+    // them and STOP wasn't saved on their file. Read every page.
+    const CUST_FIELDS = "id,phone,firstName,lastName,smsOptInPending,smsOptOut,alfredAutoRespond";
+    const readCustomers = async (filter: string): Promise<{ ok: boolean; status: number; rows: any[] }> => {
+      const rows: any[] = [];
+      for (let offset = 0; offset < 50000; offset += 1000) {
+        const r = await fetch(`${SUPABASE_URL}/rest/v1/customers?select=${CUST_FIELDS}${filter}&order=id.asc&limit=1000&offset=${offset}`, { headers: authHeaders });
+        if (!r.ok) return { ok: false, status: r.status, rows };
+        const page = await r.json().catch(() => []);
+        if (!Array.isArray(page)) break;
+        rows.push(...page);
+        if (page.length < 1000) break;
+      }
+      return { ok: true, status: 200, rows };
+    };
+    let listRes = await readCustomers(ownerFilter);
     // FIX — verified live: app_settings.owner_id is already populated on
     // this deployment, but customers/inbox_threads don't have an owner_id
     // column yet (migration 0033 not applied), so `&owner_id=eq.X` 400s the
@@ -951,9 +975,9 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
     if (!listRes.ok && ownerFilter) {
       console.warn("[TwilioSmsWebhook] scoped customers query failed (" + listRes.status + ") — retrying unscoped; migration 0033 likely not applied yet");
       ownerFilter = "";
-      listRes = await fetch(`${SUPABASE_URL}/rest/v1/customers?select=id,phone,firstName,lastName,smsOptInPending,alfredAutoRespond`, { headers: authHeaders });
+      listRes = await readCustomers("");
     }
-    const list = await listRes.json().catch(() => []);
+    const list = listRes.rows;
     const match = Array.isArray(list) ? list.find((c: any) => normalizePhoneDigits(c.phone) === fromDigits) : null;
 
     // ISSUE 7 (Inbox audit) — this webhook used to bail out immediately for
@@ -1080,7 +1104,12 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       (!vacationMode.startDate || !vacationMode.endDate ||
         (new Date().toISOString().slice(0, 10) >= vacationMode.startDate && new Date().toISOString().slice(0, 10) <= vacationMode.endDate))
     );
-    const agentEligible = !isStop && !isStart && !isOptInKeyword && !isConfirm && match && (match.alfredAutoRespond || vacationFrontDeskActive);
+    // BUG FIX — a customer who had texted STOP (smsOptOut on their file)
+    // could still get an Alfred auto-reply to a later text. Opted-out
+    // customers are never auto-answered; their text stays in the Inbox.
+    // The master switch (Settings → Alfred for customers) turns every
+    // customer auto-reply off at once, vacation front desk included.
+    const agentEligible = !isStop && !isStart && !isOptInKeyword && !isConfirm && match && !match.smsOptOut && customerAgentEnabled && (match.alfredAutoRespond || vacationFrontDeskActive);
     // FEATURE — reply watching (see _lib/alfredReplyWatch.ts). If Alfred
     // asked this customer something ("when's your birthday?") and is waiting
     // on their answer, read the reply first: an answer gets saved to their
@@ -1089,7 +1118,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       const watch = await findActiveWatch(authHeaders, ownerId, match.id).catch(() => null);
       if (watch) {
         const watchCtx = { authHeaders, ownerId, companyName, twilioSid, twilioToken, twilioFrom, origin: new URL(context.request.url).origin, fromPhone: from, ownerPhone: myPhone, env: context.env as Record<string, string> };
-        const custCtx = { authHeaders, ownerId, companyName, twilioSid, twilioToken, twilioFrom, ownerPhone: myPhone, autoApproveReschedules: alfredAutoApproveReschedules };
+        const custCtx = { authHeaders, ownerId, companyName, twilioSid, twilioToken, twilioFrom, ownerPhone: myPhone, perms: customerPerms, timeZone, origin: new URL(context.request.url).origin };
         context.waitUntil((async () => {
           try {
             const text = await resolveIncomingText(params, bodyRaw, twilioSid, twilioToken, { ...(modelKeys || {}), openai: (modelKeys || {}).openai || openaiKey }, (context.env as any).AI, context.env.SUPABASE_SERVICE_ROLE_KEY, ownerId);
@@ -1104,7 +1133,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       }
     }
     if (agentEligible) {
-      const custCtx = { authHeaders, ownerId, companyName, twilioSid, twilioToken, twilioFrom, ownerPhone: myPhone, autoApproveReschedules: alfredAutoApproveReschedules };
+      const custCtx = { authHeaders, ownerId, companyName, twilioSid, twilioToken, twilioFrom, ownerPhone: myPhone, perms: customerPerms, timeZone, origin: new URL(context.request.url).origin };
       context.waitUntil(
         resolveIncomingText(params, bodyRaw, twilioSid, twilioToken, { ...(modelKeys || {}), openai: (modelKeys || {}).openai || openaiKey }, (context.env as any).AI, context.env.SUPABASE_SERVICE_ROLE_KEY, ownerId)
           .then((text) => isTranscriptionFailureNote(text)

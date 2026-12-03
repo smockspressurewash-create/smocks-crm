@@ -38,6 +38,7 @@ import { readAsTable, recordsFromTable, describeColumns, extractRecordsWithAI, b
 import { supabase, getStoredGoogleConnection } from "../../lib/supabase";
 import { runAlfredHealthCheck } from "../ui/AlfredHealthPanel";
 import { searchCustomers as auditSearch, findDuplicateCustomers, customersMissingInfo, filterCustomers } from "../../lib/customerAudit";
+import { skipVisitPlan } from "../../lib/skipVisit";
 import { createCalendarEvent, updateCalendarEvent, deleteCalendarEvent, fetchDriveFiles, MOCK_GOOGLE_DATA, fmtSize, fmtDate, fileIcon } from "../../lib/google";
 import { usePersistent } from "../../hooks/usePersistent";
 import { usePersistentRaw } from "../../hooks/usePersistentRaw";
@@ -1855,7 +1856,10 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     schedule_job: "schedule_jobs",
     reschedule_job: "modify_jobs", cancel_job: "modify_jobs", update_job_priority: "modify_jobs", add_checklist_item: "modify_jobs", attach_file_to_job: "modify_jobs",
     assign_employee: "manage_crew", request_employee: "manage_crew", respond_to_job_request: "manage_crew",
-    approve_customer_request: "manage_crew", decline_customer_request: "manage_crew", move_candidate_phase: "manage_crew",
+    // approve/decline_customer_request are Will's own yes/no on a
+    // customer's text, not Alfred acting alone, so no switch blocks them
+    // (they used to sit under "Assign Crew").
+    move_candidate_phase: "manage_crew",
     create_estimate: "create_quotes", create_invoice: "create_quotes", mark_invoice_paid: "create_quotes",
     send_estimate: "send_quotes",
     send_reminder: "message_customers", text_phone_number: "message_customers",
@@ -3679,7 +3683,9 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           return { success: true, status: inputs.approve ? "approved" : "denied" };
         }
         case "list_pending_customer_requests": {
-          const { data: rows } = await (supabase as any).from("alfred_pending_actions").select("id,customer_id,job_id,kind,proposed,created_at").eq("owner_id", ownerId).eq("status", "pending").order("created_at", { ascending: false }).limit(25);
+          // Customer requests only. "Ask first" action approvals have their own
+          // tools (list_pending_approvals) and no customer.
+          const { data: rows } = await (supabase as any).from("alfred_pending_actions").select("id,customer_id,job_id,kind,proposed,created_at").eq("owner_id", ownerId).eq("status", "pending").neq("kind", "action_confirmation").order("created_at", { ascending: false }).limit(25);
           if (!rows || rows.length === 0) return { success: true, requests: [], summary: "Nothing pending." };
           return {
             success: true,
@@ -3691,44 +3697,73 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
         }
         case "approve_customer_request": {
           if (!inputs.requestId) return { error: "requestId required" };
-          const { data: row } = await (supabase as any).from("alfred_pending_actions").select("id,customer_id,job_id,kind,proposed,customer_phone,status").eq("id", inputs.requestId).maybeSingle();
+          const { data: row } = await (supabase as any).from("alfred_pending_actions").select("id,customer_id,job_id,kind,proposed,customer_phone,status").eq("id", inputs.requestId).eq("owner_id", ownerId).maybeSingle();
           if (!row) return { error: "Request not found." };
           if (row.status !== "pending") return { error: `That request was already ${row.status}.` };
-          if (row.kind === "reschedule") {
-            const patch: any = { scheduledDate: row.proposed.toDate };
-            if (row.proposed.toTime) patch.scheduledTime = row.proposed.toTime;
+          if (row.kind === "action_confirmation") return { error: "That's an action approval — use approve_pending_action." };
+          const custRow = customers.find((x: any) => x.id === row.customer_id);
+          let confirmMsg = "";
+          if (row.kind === "reschedule" || row.kind === "skip") {
+            let patch: any;
+            let nextDate: string | null = null;
+            const job = jobs.find((x: any) => x.id === row.job_id);
+            if (row.kind === "reschedule") {
+              patch = { scheduledDate: row.proposed.toDate };
+              if (row.proposed.toTime) patch.scheduledTime = row.proposed.toTime;
+            } else {
+              if (!job) return { error: "That visit isn't on the schedule anymore." };
+              const plan = skipVisitPlan(job, row.proposed?.reason || "customer asked by text");
+              patch = plan.patch; nextDate = plan.nextDate;
+            }
             // SECURITY/SYNC FIX (audit finding) — same 0-row check needed here.
             const moveRes = await (supabase as any).from("jobs").update(patch).eq("id", row.job_id).select("id");
-            if (moveRes?.error) return { error: "Couldn't move the job — " + moveRes.error.message };
-            if (!Array.isArray(moveRes?.data) || moveRes.data.length === 0) return { error: "The job couldn't be moved — it may not exist or belong to a different account." };
+            if (moveRes?.error) return { error: "Couldn't change the job — " + moveRes.error.message };
+            if (!Array.isArray(moveRes?.data) || moveRes.data.length === 0) return { error: "The job couldn't be changed — it may not exist or belong to a different account." };
             setJobs((prev: any[]) => prev.map((x: any) => x.id === row.job_id ? { ...x, ...patch } : x));
+            confirmMsg = row.kind === "reschedule"
+              ? `Hi ${custRow?.firstName || ""}, you're all set — we've moved your appointment to ${row.proposed.toDate}${row.proposed.toTime ? " at " + row.proposed.toTime : ""}. See you then!`
+              : nextDate
+                ? `Hi ${custRow?.firstName || ""}, no problem — we've skipped your ${job?.scheduledDate} visit. Your next one is ${nextDate}.`
+                : `Hi ${custRow?.firstName || ""}, no problem — your ${job?.scheduledDate} visit is cancelled.`;
+          } else if (row.kind === "send_invoice") {
+            const inv = estimates.find((x: any) => x.id === row.proposed?.invoiceId);
+            if (!inv) return { error: "That invoice isn't on file anymore." };
+            confirmMsg = `Hi ${custRow?.firstName || ""}, here's your invoice from ${settings.companyName || "us"} for $${Number(row.proposed?.amount || inv.total || 0).toFixed(2)}. View and pay: ${window.location.origin}/#/estimate/${inv.id}`;
+          } else {
+            return { error: `Don't know how to approve a "${row.kind}" request.` };
           }
           {
             const resolveRes = await (supabase as any).from("alfred_pending_actions").update({ status: "approved", resolved_at: new Date().toISOString() }).eq("id", row.id).select("id");
             if (resolveRes?.error || !Array.isArray(resolveRes?.data) || resolveRes.data.length === 0) return { error: "Couldn't mark the request resolved — " + (resolveRes?.error?.message || "it may belong to a different account") };
           }
-          const custRow = customers.find((x: any) => x.id === row.customer_id);
-          const confirmMsg = `Hi ${custRow?.firstName || ""}, you're all set — we've moved your appointment to ${row.proposed.toDate}${row.proposed.toTime ? " at " + row.proposed.toTime : ""}. See you then!`;
           let notifyWarning: string | undefined;
           try {
-            await twilioSend(settings, row.customer_phone, confirmMsg);
-            logOutboundSmsToInbox({ contactName: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), contactPhone: row.customer_phone, customerId: row.customer_id, body: confirmMsg }).catch(() => {});
+            await twilioSend(settings, row.customer_phone || custRow?.phone, confirmMsg);
+            logOutboundSmsToInbox({ contactName: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), contactPhone: row.customer_phone || custRow?.phone, customerId: row.customer_id, body: confirmMsg }).catch(() => {});
           } catch (e: any) { notifyWarning = "Approved, but couldn't text the customer — " + (e?.message || String(e)); }
           toast("Customer request approved");
           return { success: true, ...(notifyWarning ? { notifyWarning } : {}) };
         }
         case "decline_customer_request": {
           if (!inputs.requestId) return { error: "requestId required" };
-          const { data: row } = await (supabase as any).from("alfred_pending_actions").select("id,customer_id,customer_phone,status").eq("id", inputs.requestId).maybeSingle();
+          const { data: row } = await (supabase as any).from("alfred_pending_actions").select("id,customer_id,customer_phone,kind,status").eq("id", inputs.requestId).eq("owner_id", ownerId).maybeSingle();
           if (!row) return { error: "Request not found." };
           if (row.status !== "pending") return { error: `That request was already ${row.status}.` };
-          await (supabase as any).from("alfred_pending_actions").update({ status: "declined", resolved_at: new Date().toISOString() }).eq("id", row.id);
+          // BUG FIX — this write wasn't checked, so the customer could be
+          // told "no" while the request stayed pending.
+          const declineRes = await (supabase as any).from("alfred_pending_actions").update({ status: "declined", resolved_at: new Date().toISOString() }).eq("id", row.id).select("id");
+          if (declineRes?.error || !Array.isArray(declineRes?.data) || declineRes.data.length === 0) return { error: "Couldn't mark the request declined — " + (declineRes?.error?.message || "it may belong to a different account") };
           const custRow = customers.find((x: any) => x.id === row.customer_id);
-          const declineMsg = `Hi ${custRow?.firstName || ""}, unfortunately that time doesn't work${inputs.reason ? ` (${inputs.reason})` : ""} — give us a call/text and we'll find something that does.`;
+          const why = inputs.reason ? ` (${inputs.reason})` : "";
+          const declineMsg = row.kind === "send_invoice"
+            ? `Hi ${custRow?.firstName || ""}, Will is going to follow up with you about your bill personally${why}.`
+            : row.kind === "skip"
+              ? `Hi ${custRow?.firstName || ""}, we weren't able to skip that visit${why} — give us a call/text and we'll sort it out.`
+              : `Hi ${custRow?.firstName || ""}, unfortunately that time doesn't work${why} — give us a call/text and we'll find something that does.`;
           let notifyWarning: string | undefined;
           try {
-            await twilioSend(settings, row.customer_phone, declineMsg);
-            logOutboundSmsToInbox({ contactName: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), contactPhone: row.customer_phone, customerId: row.customer_id, body: declineMsg }).catch(() => {});
+            await twilioSend(settings, row.customer_phone || custRow?.phone, declineMsg);
+            logOutboundSmsToInbox({ contactName: `${custRow?.firstName || ""} ${custRow?.lastName || ""}`.trim(), contactPhone: row.customer_phone || custRow?.phone, customerId: row.customer_id, body: declineMsg }).catch(() => {});
           } catch (e: any) { notifyWarning = "Declined, but couldn't text the customer — " + (e?.message || String(e)); }
           toast("Customer request declined");
           return { success: true, ...(notifyWarning ? { notifyWarning } : {}) };
@@ -5497,7 +5532,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
         // mode's own autonomyLevel already uses) — this is what governs
         // Alfred's baseline behavior the rest of the time, since vacation
         // mode's own autonomyLevel only applies while it's actually active.
-        : `\n\nGENERAL AUTONOMY LEVEL (owner's standing preference, set at signup, changeable in Settings): ${(settings as any)?.alfredAutonomyLevel || "ask_first"} (manage_everything = act on the owner's behalf without asking first; ask_first = prepare/draft things — estimates, messages, schedule changes — but confirm with the owner before sending/committing anything customer-facing or irreversible; hold_everything = don't take proactive action, just answer questions and take messages). VACATION MODE: not set. If the owner mentions going on vacation, being out, or unreachable, walk them through set_vacation_mode conversationally (see tool description) rather than guessing any of its fields.`;
+        : `\n\nGENERAL AUTONOMY LEVEL (owner's standing preference, set at signup, changeable in Settings): ${(settings as any)?.alfredAutonomyLevel || "manage_everything"} (manage_everything = act on the owner's behalf without asking first; ask_first = prepare/draft things — estimates, messages, schedule changes — but confirm with the owner before sending/committing anything customer-facing or irreversible; hold_everything = don't take proactive action, just answer questions and take messages). VACATION MODE: not set. If the owner mentions going on vacation, being out, or unreachable, walk them through set_vacation_mode conversationally (see tool description) rather than guessing any of its fields.`;
       // BUG FIX — this used to check only settings.googleConnected, a
       // React-state flag that can lag behind the real connection state (see
       // getStoredGoogleConnection() in lib/supabase.ts), which is why Alfred
