@@ -30,6 +30,7 @@ import { useIsMobile } from "../../hooks/useIsMobile";
 import { AddPhoneInline, saveCustomerPhone } from "../ui/AddPhoneInline";
 import { showSendReport, okResult, failResult, skipResult, type SendResult } from "../../lib/sendReport";
 import { calendarCheckSoon } from "../../lib/calendarSync";
+import { skipVisitPlan } from "../../lib/skipVisit";
 
 const FREQ_OPTIONS = [
   { key: "one_time", label: "One-time" },
@@ -321,6 +322,21 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   const [routeMapOpen, setRouteMapOpen] = useState(true);
   const [cardLink, setCardLink] = useState<any>(null);
   const [cardLinkBusy, setCardLinkBusy] = useState(false);
+  // Owner request: easy cancel when a customer cancels ahead of time.
+  const cancelStop = async (job: any) => {
+    const c = cf(job.customerId);
+    const name = c ? `${c.firstName} ${c.lastName}`.trim() : "this customer";
+    const plan = skipVisitPlan(job);
+    const msg = plan.nextDate
+      ? `${name} cancelled the ${dayLabel(job.scheduledDate)} cleaning?\n\nThis visit is skipped and nothing is charged. Their next visit stays on the schedule: ${dayLabel(plan.nextDate)}.`
+      : `Cancel ${name}'s ${dayLabel(job.scheduledDate)} cleaning? It's a one-time job, so it comes off the schedule.`;
+    if (!window.confirm(msg)) return;
+    if (await patchJobs([job.id], plan.patch)) {
+      toast?.(plan.nextDate ? `${name}'s visit skipped — next visit ${dayLabel(plan.nextDate)} ✓` : `${name}'s cleaning cancelled ✓`, "green");
+      calendarCheckSoon();
+      setRoute(null);
+    }
+  };
   const routeLunch = { lunchMinutes: Number((settings as any)?.routeLunchMinutes) || 0, lunchEarliestMinutes: 240 };
   // Locked stops (by customer, so a lock carries to every repeat visit).
   const routeLocks: Record<string, boolean> = (settings as any)?.trashRouteLocks || {};
@@ -360,10 +376,10 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // days (e.g. March) can now be optimized too, and the route says it isn't
   // saved until "Save this order" is tapped.
   const [routeSaved, setRouteSaved] = useState(true);
-  const buildRoute = async (mode: "optimize" | "saved" = "optimize") => {
+  const buildRoute = async (mode: "optimize" | "saved" = "optimize", quiet = false) => {
     const dayStops = upcomingDays.find(d => d.date === routeDate)?.stops.map(s => s.job);
     const dayJobs = (dayStops || trashJobs.filter(j => j.scheduledDate === routeDate)).filter(j => j.status !== "cancelled" && j.status !== "completed");
-    if (dayJobs.length === 0) { toast?.("No trash-can jobs scheduled that day", "yellow"); return; }
+    if (dayJobs.length === 0) { if (!quiet) toast?.("No trash-can jobs scheduled that day", "yellow"); setRoute(null); return; }
     setRouteBuilding(true);
     // OWNER REQUEST (2026-12-02, mid-route): optimizing today after some
     // stops are done starts from where the crew is now (phone location, else
@@ -408,12 +424,12 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const nowMin = (() => { const d = new Date(); return Math.ceil((d.getHours() * 60 + d.getMinutes() + 5) / 5) * 5; })();
     setRouteStart(midRoute && mode === "optimize" ? Math.max(nowMin, times.length ? Math.min(...times) : 0) : (times.length ? Math.min(...times) : 540));
     setRouteNote(missing ? `${missing} stop${missing !== 1 ? "s" : ""} couldn't be placed on the map${error ? " (" + error + ")" : ""} — they're at the end. Check the address on the customer.` : "");
-    if (missing) toast?.(`${missing} address${missing !== 1 ? "es" : ""} couldn't be found on the map${error ? " — " + error : ""}`, "yellow");
+    if (missing && !quiet) toast?.(`${missing} address${missing !== 1 ? "es" : ""} couldn't be found on the map${error ? " — " + error : ""}`, "yellow");
     if (midRoute && !missing && !far?.length) setRouteNote(`${doneToday.length} stop${doneToday.length !== 1 ? "s" : ""} already done today and left as they are. The rest start from ${gps ? "where you are now" : "your last finished stop"}, at the current time.`);
     if (far?.length) setRouteNote(`Map location looks wrong for ${far.join(", ")} (far from the other stops). Check the address on the customer; ${far.length === 1 ? "it's" : "they're"} kept in place, not routed.`);
     setRoute(entries);
     setRouteSaved(mode === "saved");
-    toast?.(mode === "saved" ? "Showing the saved order — move or lock stops, then save" : lockedHere.size > 0 ? `Optimized around ${lockedHere.size} locked stop${lockedHere.size !== 1 ? "s" : ""}. Tap "Save this order" to keep it.` : `Route built — ${dayJobs.length} stop${dayJobs.length !== 1 ? "s" : ""}. Tap "Save this order" to keep it.`, "green");
+    if (!quiet) toast?.(mode === "saved" ? "Showing the saved order — move or lock stops, then save" : lockedHere.size > 0 ? `Optimized around ${lockedHere.size} locked stop${lockedHere.size !== 1 ? "s" : ""}. Tap "Save this order" to keep it.` : `Route built — ${dayJobs.length} stop${dayJobs.length !== 1 ? "s" : ""}. Tap "Save this order" to keep it.`, "green");
   };
 
   // ── Saved, named Routes (persisted — distinct from the ad-hoc same-day
@@ -872,6 +888,17 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   useEffect(() => {
     if (selected && selected.date !== selectedDay) { setSelectedDay(selected.date); setRouteDate(selected.date); }
   }, [selected?.date]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Owner request: every day shows its route on the map (saved order, line
+  // from stop to stop) without tapping anything first.
+  const autoRouteKey = `${tab}|${routeDate}|${(upcomingDays.find(d => d.date === routeDate)?.stops || []).map(s => s.job.id + (s.job.scheduledTime || "")).join(",")}`;
+  const lastAutoRoute = React.useRef("");
+  useEffect(() => {
+    if (tab !== "schedule" || !routeDate || routeBuilding) return;
+    if (route && !routeSaved) return; // don't throw away unsaved changes
+    if (lastAutoRoute.current === autoRouteKey) return;
+    lastAutoRoute.current = autoRouteKey;
+    buildRoute("saved", true);
+  }, [autoRouteKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const weekStart = (date: string) => { const d = new Date(date + "T12:00:00"); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d; };
   const scheduleWeeks = (() => {
     const out: { key: string; label: string; days: typeof upcomingDays }[] = [];
@@ -1088,6 +1115,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                   <span className="block text-[10px] text-white/40 truncate">{j?.address}</span>
                 </span>
                 <span className="text-white/40 shrink-0 text-[10px] text-right">{entry.driveMinutes ? <>{entry.driveMinutes}m drive<br /></> : null}{(j as any)?.cansCount || 1} cans · ~{entry.estMinutes}m</span>
+                {j && j.scheduledDate === routeDate && <button onClick={() => cancelStop(j)} className="px-1.5 py-1 rounded bg-white/5 text-white/40 hover:text-red-300 hover:bg-red-950/40 flex-shrink-0 text-[10px]" title="Customer cancelled this visit" data-cancel-stop={j.id}><X size={11} /></button>}
               </div>;
             })(); }); })()}
             <GBtn variant="ghost" disabled={savingRouteTimes} className="!text-xs w-full !justify-center" onClick={async () => {
@@ -1124,6 +1152,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                               <div data-stop-price>{fmt(chargedOf(job))}{Number((job as any).tax) > 0 ? <span className="text-white/30"> incl. tax</span> : null}</div>
                               <div>{(job as any).cansCount || 1} can{((job as any).cansCount || 1) !== 1 ? "s" : ""}{rep ? " · repeat" : ""}</div>
                             </div>
+                            {!rep && <button onClick={() => cancelStop(job)} className="px-2 py-1 rounded bg-white/5 text-white/50 hover:text-red-300 hover:bg-red-950/40 flex-shrink-0 text-[10px]" title="Customer cancelled this visit" data-cancel-stop={job.id}><X size={11} className="inline mr-0.5" />Cancel</button>}
                             <button onClick={() => openEditJob(job)} className="p-1.5 rounded bg-white/5 text-white/50 hover:text-white flex-shrink-0" title="Edit"><Edit2 size={11} /></button>
                           </div>
                         );

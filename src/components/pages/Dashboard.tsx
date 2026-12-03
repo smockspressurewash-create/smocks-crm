@@ -60,6 +60,8 @@ const DASH_POST_DEFAULTS = [
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
+import { skipVisitPlan } from "../../lib/skipVisit";
+import { calendarCheckSoon } from "../../lib/calendarSync";
 import { jobPriceWithTax } from "../../lib/salesTax";
 import { twilioSend, sendOwnerGmailOnly, logOutboundSmsToInbox, emailShell } from "../../lib/messaging";
 import { showSendReport, okResult, failResult } from "../../lib/sendReport";
@@ -859,6 +861,20 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     toast?.("Problem saved on the job ✓ — it shows in the job's activity and has a Problem tag", "green");
     setOwnerProblemOpen(false); setOwnerProblemText("");
   };
+  // Owner request: customer cancelled — skip this visit (next repeat stays
+  // booked) or cancel a one-time job, then move on to the next stop.
+  const ownerCancelStop = async () => {
+    const j: any = ownerActiveJob;
+    if (!j) return;
+    const c: any = ownerActiveCustomer;
+    const name = c ? `${c.firstName || ""} ${c.lastName || ""}`.trim() : "This customer";
+    const plan = skipVisitPlan(j);
+    if (!window.confirm(plan.nextDate ? `${name} cancelled today's visit? It's skipped (nothing charged) and their next visit stays booked for ${plan.nextDate}.` : `Cancel ${name}'s job? It's a one-time job, so it comes off the schedule.`)) return;
+    const r = await ownerUpdateJob(j.id, plan.patch);
+    if (r?.error) return;
+    calendarCheckSoon();
+    toast?.(plan.nextDate ? `${name}'s visit skipped — next ${plan.nextDate} ✓` : `${name}'s job cancelled ✓`, "green");
+  };
   const [ownerFinishing, setOwnerFinishing] = useState(false);
   const ownerFinishStop = async () => {
     const j: any = ownerActiveJob;
@@ -1524,6 +1540,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
             <GBtn variant="ghost" onClick={() => { setOwnerTextOpen(v => !v); setOwnerProblemOpen(false); if (!ownerTextBody) setOwnerTextBody(`Hi ${ownerActiveCustomer?.firstName || "there"}, `); }} className="flex-1 !justify-center !text-xs" data-text-customer><MessageSquare size={12} className="inline mr-1" />Text customer</GBtn>
             {ownerActiveCustomer?.phone && <a href={`tel:${String(ownerActiveCustomer.phone).replace(/[^\d+]/g, "")}`} className="flex-1 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-xs font-medium border border-white/15 bg-white/5 hover:bg-white/10 transition"><Phone size={12} />Call</a>}
             <GBtn variant="ghost" onClick={() => { setOwnerProblemOpen(v => !v); setOwnerTextOpen(false); }} className="flex-1 !justify-center !text-xs" data-report-problem><AlertTriangle size={12} className="inline mr-1" />Report a problem</GBtn>
+            {!ownerActiveJob.arrivedAt && <GBtn variant="ghost" onClick={ownerCancelStop} className="flex-1 !justify-center !text-xs" data-cancel-visit><X size={12} className="inline mr-1" />Customer cancelled</GBtn>}
           </div>
           {ownerTextOpen && (
             <div className="mt-2 space-y-2" data-text-box>
