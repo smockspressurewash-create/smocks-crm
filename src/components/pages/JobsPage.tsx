@@ -187,6 +187,9 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
     setDetailId(initialDetailId);
     onInitialDetailIdConsumed();
   }, [initialDetailId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Phones fold Priority / Sort / Select all under "Filters" (owner request
+  // 2026-12-03: the phone app must not be overwhelming).
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [prioFilter, setPrioFilter] = useState("all");
   const [search, setSearch] = useState("");
   // FIX 12 — was only 3 sort buttons (Date/Priority/Amount), each with a
@@ -1520,11 +1523,12 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/40" />
           <GInput placeholder="Search customer, address, tag..." value={search} onChange={e => setSearch(e.target.value)} className="!pl-9 !py-1.5 !text-xs" />
         </div>
-        <div className="flex flex-wrap gap-1 items-center">
+        <button onClick={() => setFiltersOpen(o => !o)} data-jobs-filters aria-expanded={filtersOpen} className="md:hidden px-3 py-1.5 rounded-lg text-xs border border-white/10 bg-white/5 text-white/70">{filtersOpen ? "Hide filters" : "Filters"}{prioFilter !== "all" ? " (1)" : ""}</button>
+        <div className={(filtersOpen ? "flex" : "hidden") + " md:flex flex-wrap gap-1 items-center"}>
           <span className="text-[10px] text-white/40 uppercase tracking-wider mr-1">Priority:</span>
           {["all", ...priorityLevels.map(p => p.key)].map(p => <button key={p} onClick={() => setPrioFilter(p)} className={"px-2.5 py-1 rounded-lg text-[11px] transition border capitalize " + (prioFilter === p ? "bg-red-900/40 border-red-500/50 text-white" : "bg-black/40 border-red-900/30 text-white/60 hover:text-white")}>{p}</button>)}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className={(filtersOpen ? "flex" : "hidden") + " md:flex items-center gap-1.5"}>
           <span className="text-[10px] text-white/40 uppercase tracking-wider">Sort:</span>
           <GSel value={sortBy} onChange={e => setSortBy(e.target.value)} className="!text-xs !py-1.5 !w-44">
             <option value="date_desc" className="bg-black">{tab === "completed" ? "Recently Completed" : tab === "cancelled" ? "Recently Cancelled" : "Recently Scheduled"}</option>
@@ -1536,7 +1540,7 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
           </GSel>
         </div>
         <GBtn onClick={() => setRouteOpen(true)} variant="ghost" className="!text-xs !py-1.5"><Navigation size={12} className="inline mr-1.5" />Route ({todayScheduled.length})</GBtn>
-        <button onClick={() => { const all = filtered.map(j => j.id); setBulkSelected(bulkSelected.length === all.length ? [] : all); }} className="px-2.5 py-1.5 rounded-lg text-[11px] border border-red-900/30 bg-black/40 text-white/60 hover:text-white flex items-center gap-1">
+        <button onClick={() => { const all = filtered.map(j => j.id); setBulkSelected(bulkSelected.length === all.length ? [] : all); }} className={(filtersOpen ? "flex" : "hidden") + " md:flex px-2.5 py-1.5 rounded-lg text-[11px] border border-red-900/30 bg-black/40 text-white/60 hover:text-white items-center gap-1"}>
           <CheckSquare size={11} />{bulkSelected.length === filtered.length && filtered.length > 0 ? "Deselect all" : "Select all"}
         </button>
       </div>
@@ -1545,7 +1549,7 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
       <OwnerShiftBar ownerEmp={ownerEmp} toast={toast} onChange={setOwnerClockOverride} />
 
       {tab !== "unscheduled" && <div className="grid md:grid-cols-2 gap-4">
-        {filtered.map(j => {
+        {filtered.map((j, jIdx) => {
           const c = customers.find(x => x.id === j.customerId);
           const dn = (j.checklist || []).filter(x => x.done).length;
           const crewNames = (j.crew || []).map(id => employees.find(e => e.id === id)).filter(Boolean);
@@ -1693,7 +1697,8 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
                 <div className="mb-3 flex items-center gap-2 text-[11px] text-white/45"><span>Checklist {dn}/{ckTotal}</span><div className="flex-1 h-1 rounded-full bg-white/10 overflow-hidden"><div className="h-full bg-red-600/70" style={{ width: `${Math.round((dn / ckTotal) * 100)}%` }} /></div></div>
               ) : null}
 
-              <div className="md:hidden text-[10px] text-white/30 text-center mb-2 border border-dashed border-red-900/20 rounded py-1">← swipe left to advance</div>
+              {/* Said once, on the first card, not on every card. */}
+              {jIdx === 0 && <div className="md:hidden text-[10px] text-white/30 text-center mb-2 border border-dashed border-red-900/20 rounded py-1">← swipe left to advance</div>}
 
               <div className="flex gap-2 pt-2 border-t border-red-900/30 flex-wrap">
                 {/* On My Way — only when the owner is the one heading there. */}
@@ -1879,7 +1884,9 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
                     }
                   } else toast("Rescheduled to " + newDate);
                 }} className="flex-1 text-xs text-blue-400 flex items-center justify-center gap-1 py-1.5 border border-blue-700/30 rounded-lg hover:bg-blue-950/30 transition"><RefreshCw size={10} />Reschedule + Text</button>}
-                <button onClick={() => setDeleteModal(j.id)} className="flex-1 text-xs text-red-400 flex items-center justify-center gap-1 py-1.5 border border-red-700/30 rounded-lg hover:bg-red-950/30 transition"><Trash2 size={10} />Delete Job</button>
+                {/* Phones: delete from the card's tick box + Delete (bulk bar), so
+                    every card isn't carrying a red Delete button. */}
+                <button onClick={() => setDeleteModal(j.id)} className="flex-1 text-xs text-red-400 hidden md:flex items-center justify-center gap-1 py-1.5 border border-red-700/30 rounded-lg hover:bg-red-950/30 transition"><Trash2 size={10} />Delete Job</button>
               </div>
             </Glass>
           );

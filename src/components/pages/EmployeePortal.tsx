@@ -38,7 +38,7 @@ import { skipVisitPlan } from "../../lib/skipVisit";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer, nextVisitBookedOnServer } from "../../lib/jobStatusGuard";
 import { jobPriceWithTax } from "../../lib/salesTax";
-import { fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
+import { clock12, fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
 import { computeDiscountsTotal } from "../../lib/utils";
 import { useOnlineStatus } from "../../hooks/useOnlineStatus";
 import { callModel, MODELS } from "../../lib/api";
@@ -439,6 +439,9 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   // Cleaning jobs keep the full screen below exactly as it was.
   const compactTrash = job.serviceCategory === "trash_can";
   const [moreOpen, setMoreOpen] = useState(false);
+  // Cleaning jobs on a phone: Running Late, Report Problem and Can't Finish
+  // fold under one "More actions" button (owner request 2026-12-03).
+  const [extrasOpen, setExtrasOpen] = useState(false);
   const [fastFinishing, setFastFinishing] = useState(false);
   const [cancellingVisit, setCancellingVisit] = useState(false);
   const [textOpen, setTextOpen] = useState(false);
@@ -2487,7 +2490,8 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   // facts, notes, then big thumb-sized buttons. Everything else on the full
   // screen is still there under "More".
   const showMore = !compactTrash || moreOpen;
-  const clock12 = (t?: string) => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ""); if (!m) return t || ""; const h = Number(m[1]); return `${((h + 11) % 12) + 1}:${m[2]} ${h < 12 ? "AM" : "PM"}`; };
+  const isPhone = typeof window !== "undefined" && window.innerWidth < 768;
+  const showExtras = showMore && (compactTrash || !isPhone || extrasOpen || runningLateOpen || reportProblemOpen || rescheduleOpen);
   const trashActive = job.status !== "completed" && job.status !== "cancelled";
   const trashPrice = compactTrash ? jobPriceWithTax(job, settings).total : 0;
   const trashCans = Number((job as any).cansCount) || 1;
@@ -2502,12 +2506,11 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           <Navigation size={16} />Directions
         </a>
       )}
+      {/* No gate code or dog here: trash cans sit at the curb (owner request 2026-12-03). */}
       <div className="flex flex-wrap gap-1.5 text-xs" data-trash-facts>
         <span className={factChip + " text-white/85"}>🗑 {trashCans} can{trashCans !== 1 ? "s" : ""}</span>
         {trashPrice > 0 && <span className={factChip + " text-green-300 font-semibold"}>{fmt(trashPrice)}</span>}
         {customer?.phone && <a href={"tel:" + customer.phone} className={factChip + " text-blue-300 flex items-center gap-1"}><Phone size={12} />{customer.phone}</a>}
-        {customer?.gateCode && <span className={factChip + " text-yellow-200"}>🔐 Gate {customer.gateCode}</span>}
-        {customer?.hasDog && <span className={factChip + " text-orange-200"}>🐕 Dog{customer.dogName ? `: ${customer.dogName}` : ""}</span>}
       </div>
       {(job.notes || (customer as any)?.notes || job.internalNotes) && (
         <div className="rounded-2xl bg-white/5 border border-white/10 p-3 space-y-1.5 text-[13px] text-white/80 break-words" data-trash-notes>
@@ -2800,7 +2803,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         )}
 
         {/* Running Late — proactively warn the customer (and owner) on any active job. */}
-        {showMore && job.status !== "completed" && job.status !== "cancelled" && (customer?.phone || customer?.email) && (
+        {showExtras && job.status !== "completed" && job.status !== "cancelled" && (customer?.phone || customer?.email) && (
           <Glass className="p-3 !bg-orange-950/15 !border-orange-700/30">
             {runningLateOpen ? (
               <div className="space-y-3">
@@ -3034,11 +3037,19 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           />
         )}
 
+        {!compactTrash && isPhone && job.status !== "completed" && job.status !== "cancelled" && (
+          <button onClick={() => setExtrasOpen(o => !o)} data-job-extras aria-expanded={showExtras}
+            className="w-full min-h-[44px] flex items-center justify-between px-4 py-2.5 rounded-2xl border border-white/10 bg-white/5 text-sm text-white/75">
+            <span>More actions <span className="text-white/40 text-xs">running late, problem, reschedule</span></span>
+            <ChevronRight size={16} className={"flex-shrink-0 transition-transform " + (showExtras ? "rotate-90" : "")} />
+          </button>
+        )}
+
         {/* FIX 8 — Report Problem: unlike OTW/Running Late, this doesn't need
             customer contact info at all — it goes to the owner, not the
             customer — so it's available on any active job regardless of
             whether the customer has a phone/email on file. */}
-        {showMore && job.status !== "completed" && job.status !== "cancelled" && (
+        {showExtras && job.status !== "completed" && job.status !== "cancelled" && (
           <Glass className="p-3 !bg-red-950/15 !border-red-700/30">
             {/* The compact trash screen has its own Report problem button. */}
             {!compactTrash && (reportProblemOpen ? (
@@ -3082,7 +3093,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         {/* FEATURE — "mark not completed / partially complete (e.g. ran out
             of chemicals at 90%) with a reason, optionally message the
             customer, and pick a reschedule day." */}
-        {showMore && job.status !== "completed" && job.status !== "cancelled" && (
+        {showExtras && job.status !== "completed" && job.status !== "cancelled" && (
           <Glass className="p-3 !bg-orange-950/15 !border-orange-700/30">
             {rescheduleOpen ? (
               <div className="space-y-3">
@@ -7114,8 +7125,10 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
             : null
           }
         </div>
-        {/* OTW + Running Late — any non-completed job */}
-        {job.status !== "completed" && job.status !== "cancelled" && (
+        {/* OTW + Running Late — any non-completed job. On a phone only the
+            next job's card shows them; the rest have them inside View Details
+            (owner request 2026-12-03: keep the phone list simple). */}
+        {job.status !== "completed" && job.status !== "cancelled" && (isNextUp || latePickerOpen || otwOpenCard || typeof window === "undefined" || window.innerWidth >= 768) && (
           <div className="px-4 pb-2 space-y-2" onClick={e => e.stopPropagation()}>
             {latePickerOpen ? (
               <div className="p-2 rounded-xl bg-orange-950/20 border border-orange-700/30 space-y-2">
@@ -7598,7 +7611,9 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                 .filter(j => j.status !== "completed" && j.status !== "cancelled" && j.scheduledDate >= todayStr)
                 .sort((a, b) => (a.scheduledDate + (a.scheduledTime || "23:59")).localeCompare(b.scheduledDate + (b.scheduledTime || "23:59")))
                 .slice(0, 3);
-              if (upNext3.length === 0) return null;
+              // Today's open jobs are already in the Today's Jobs list below,
+              // so this card only shows when today has none left (no repeats).
+              if (upNext3.length === 0 || upNext3.some(j => j.scheduledDate === todayStr)) return null;
               return (
                 <Glass className="p-4 !bg-black/30">
                   <div className="flex items-center gap-2 mb-3">
@@ -8126,11 +8141,10 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                       <CheckCircle size={16} />{shiftEndedMsg}
                     </div>
                   )}
-                  {dayClockInAt && (
+                  {/* The shift time itself is in the bar at the top of every
+                      tab, so only the lunch/pause status shows here (no repeat). */}
+                  {dayClockInAt && onLunch && (
                     <div className="text-center py-2 rounded-2xl">
-                      <div className={"font-mono text-2xl font-bold tracking-wider " + (onLunch ? "text-yellow-400" : "text-green-300")}>
-                        {shiftHHMMSS}
-                      </div>
                       {onLunch && (
                         pauseIsLunch ? (
                           lunchOverSecs > 0 ? (
@@ -8169,12 +8183,13 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                       </button>
                     )}
                   </div>
-                  <button onClick={toggleLocationSharing} disabled={locationPermissionPending} className={"w-full flex items-center justify-center gap-2 py-2 rounded-xl text-xs font-medium transition disabled:opacity-60 " + (locationSharing ? "bg-blue-900/30 border border-blue-500/40 text-blue-300" : "bg-white/5 border border-white/10 text-white/50")}>
+                  {/* While clocked in the top bar has this same switch (no repeat). */}
+                  {!dayClockInAt && <button onClick={toggleLocationSharing} disabled={locationPermissionPending} className={"w-full flex items-center justify-center gap-2 py-2 rounded-xl text-xs font-medium transition disabled:opacity-60 " + (locationSharing ? "bg-blue-900/30 border border-blue-500/40 text-blue-300" : "bg-white/5 border border-white/10 text-white/50")}>
                     {locationPermissionPending
                       ? <div className="w-3 h-3 border-2 border-white/40 border-t-transparent rounded-full animate-spin" />
                       : <MapPin size={12} />}
                     {locationPermissionPending ? "Requesting location permission…" : locationSharing ? "Sharing my location with owner 🟢" : "Share My Location (off)"}
-                  </button>
+                  </button>}
                   {/* FIX 11 — sharing itself never needs a Maps key (just browser
                       geolocation); the map preview is a nice-to-have bonus, not a
                       requirement. Without a key, show a plain confirmation badge

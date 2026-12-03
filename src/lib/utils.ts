@@ -164,6 +164,10 @@ export const checkVideoLimits = (file: File): Promise<string | null> => {
 // with a 50% deposit: this always rounded to whole dollars, so $0.50 showed
 // as "$1" and $1.06 as "$1". Whole amounts still print without cents
 // ("$300"); anything with cents shows them ("$0.50", "$1.06").
+// "14:05" -> "2:05 PM". A time that isn't HH:MM comes back as it was
+// (shared by My Work and the trash stop screen; was copied in both).
+export const clock12 = (t?: string): string => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ""); if (!m) return t || ""; const h = Number(m[1]); return `${((h + 11) % 12) + 1}:${m[2]} ${h < 12 ? "AM" : "PM"}`; };
+
 export const fmt = (n: number | undefined | null): string => {
   if (n == null || isNaN(Number(n))) return "$0";
   const v = Math.round(Number(n) * 100) / 100;
@@ -351,8 +355,9 @@ export const buildJobCalendarDescription = (
   const amount = Number(j.amount);
   if (Number.isFinite(amount) && amount > 0) lines.push(`Price: $${amount.toFixed(2)}`);
   if (j.isRecurring) lines.push(`Repeats: ${describeRecurringSchedule(j)}`);
-  if (c?.gateCode) lines.push(`Gate code: ${c.gateCode}`);
-  if (c?.hasDog) lines.push(`Dog on property${c.dogName ? `: ${c.dogName}` : ""}`);
+  // Trash can stops are curbside, so no gate code or dog (owner request 2026-12-03).
+  if (c?.gateCode && j.serviceCategory !== "trash_can") lines.push(`Gate code: ${c.gateCode}`);
+  if (c?.hasDog && j.serviceCategory !== "trash_can") lines.push(`Dog on property${c.dogName ? `: ${c.dogName}` : ""}`);
   if (j.notes) lines.push("", `Job notes: ${j.notes}`);
   if (c?.notes) lines.push("", `Customer notes: ${c.notes}`);
   lines.push("", `${linkLabel}: ${linkUrl}`);
@@ -737,6 +742,15 @@ export const repeatDayPatch = (j: any, date: string): { recurringWeekdays?: numb
   if (!j || !date || j.recurringMode !== "weekdays" || !Array.isArray(j.recurringWeekdays) || j.recurringWeekdays.length !== 1) return {};
   const wd = new Date(date + "T12:00:00").getDay();
   return j.recurringWeekdays[0] === wd ? {} : { recurringWeekdays: [wd] };
+};
+
+// True when every job this customer has is a trash can stop. Trash cans sit
+// at the curb, so their screens and forms skip gate code and dog questions
+// (owner request 2026-12-03). The saved values are kept, only hidden.
+export const isTrashOnlyCustomer = (customerId: string | undefined | null, jobs: any[] = []): boolean => {
+  if (!customerId) return false;
+  const mine = jobs.filter(j => j && j.customerId === customerId);
+  return mine.length > 0 && mine.every(j => j.serviceCategory === "trash_can");
 };
 
 // One-time move (owner request 2026-12-03): a visit moved to another day for

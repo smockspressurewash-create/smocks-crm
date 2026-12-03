@@ -905,6 +905,10 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
 
   // ── Page layout: one tab at a time ──────────────────────────────────────
   const [tab, setTab] = useState<"schedule" | "customers" | "routes" | "planning" | "settings">("schedule");
+  // Phones list the next 4 weeks of days; the rest open with "Show more"
+  // (owner request 2026-12-03: the phone app must not be overwhelming).
+  const [allWeeks, setAllWeeks] = useState(false);
+  const isPhone = typeof window !== "undefined" && window.innerWidth < 768;
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [custSearch, setCustSearch] = useState("");
   const selected = upcomingDays.find(d => d.date === selectedDay) || upcomingDays[0] || null;
@@ -960,7 +964,9 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     // 56px + safe-area-inset-bottom on notch phones can exceed main's 64px
     // reservation) with no more scroll room to reveal it.
     <div className="space-y-4 pb-10 md:pb-0">
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      {/* Phones skip these four tiles so the schedule is on screen first;
+          the counts are on the tabs and the prices are under Settings. */}
+      <div className="hidden md:grid grid-cols-2 md:grid-cols-4 gap-3">
         <Stat icon={Trash2} label="Upcoming Visits" value={String(upcoming.length)} />
         <Stat icon={DollarSign} label="Cost / Can" value={fmt(costPerCan)} />
         <Stat icon={Clock} label="Est. Min / Can" value={String(minutesPerCan)} />
@@ -1018,25 +1024,12 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
           <div className="font-semibold text-sm flex items-center gap-2"><Calendar size={14} className="text-green-400" />Schedule</div>
           {upcomingDays.length > 0 && <GBtn onClick={openSchedTextAll} className="!text-xs" data-sched-text-all><Send size={12} className="inline mr-1" />Text everyone their day</GBtn>}
         </div>
-        {/* Owner request: every customer with a cleaning today gets a
-            "cleaning is today" text. Sent by the server each morning
-            (functions/api/_lib/trashDayTexts.ts), once per customer per day. */}
-        <label className="flex items-start gap-2 text-[11px] text-white/70 cursor-pointer select-none" data-trash-day-text>
-          <input type="checkbox" className="mt-0.5 accent-red-500" checked={(settings as any)?.trashDayOfText !== false}
-            onChange={e => setSettings?.((prev: any) => ({ ...prev, trashDayOfText: e.target.checked }))} />
-          <span><span className="font-semibold text-white/85">Text customers the morning of their cleaning</span> — everyone with a cleaning today gets one text after 7am ("your trash can cleaning is today"). Skips anyone who replied STOP.</span>
-        </label>
-        <label className="flex items-start gap-2 text-[11px] text-white/70 cursor-pointer select-none" data-trash-eve-text>
-          <input type="checkbox" className="mt-0.5 accent-red-500" checked={(settings as any)?.trashDayBeforeText !== false}
-            onChange={e => setSettings?.((prev: any) => ({ ...prev, trashDayBeforeText: e.target.checked }))} />
-          <span><span className="font-semibold text-white/85">Text customers the evening before</span> — everyone with a cleaning tomorrow gets one text after 5pm ("your trash can cleaning is tomorrow").</span>
-        </label>
         {upcomingDays.length === 0 ? (
           <div className="text-center py-6 text-white/30 text-xs">No trash can days scheduled yet — add customers on the Customers tab.</div>
         ) : (
           <div className="grid md:grid-cols-[230px_1fr] gap-4">
             <div className="space-y-3 md:max-h-[560px] md:overflow-y-auto md:pr-1">
-              {scheduleWeeks.map(w => (
+              {scheduleWeeks.filter((w, i) => !isPhone || allWeeks || i < 4 || w.days.some(d => d.date === selectedDay)).map(w => (
                 <div key={w.key} className="space-y-1.5">
                   <div className="text-[10px] uppercase tracking-wider text-white/40">{w.label}</div>
                   <div className="grid grid-cols-2 md:grid-cols-1 gap-1.5">
@@ -1061,6 +1054,9 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                   </div>
                 </div>
               ))}
+              {isPhone && !allWeeks && scheduleWeeks.length > 4 && (
+                <button onClick={() => setAllWeeks(true)} data-more-weeks className="w-full py-2.5 rounded-lg border border-white/10 bg-white/5 text-xs text-white/70">Show {scheduleWeeks.length - 4} more weeks</button>
+              )}
             </div>
             {selected ? (() => {
               const { date, stops } = selected;
@@ -1478,6 +1474,24 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       </>}
 
       {tab === "settings" && <>
+      {/* Owner request: every customer with a cleaning today gets a
+          "cleaning is today" text, and the evening before a "tomorrow" text.
+          Sent by the server (functions/api/_lib/trashDayTexts.ts), once per
+          customer per day. Moved here from the Schedule tab (2026-12-03). */}
+      <Glass className="p-4 space-y-2">
+        <label className="flex items-start gap-2 text-xs text-white/70 cursor-pointer select-none" data-trash-day-text>
+          <input type="checkbox" className="mt-0.5 accent-red-500" checked={(settings as any)?.trashDayOfText !== false}
+            onChange={e => setSettings?.((prev: any) => ({ ...prev, trashDayOfText: e.target.checked }))} />
+          <span><span className="font-semibold text-white/90">Text customers the morning of their cleaning</span>
+            <span className="block text-white/55 mt-0.5">One text after 7am. Skips anyone who replied STOP.</span></span>
+        </label>
+        <label className="flex items-start gap-2 text-xs text-white/70 cursor-pointer select-none" data-trash-eve-text>
+          <input type="checkbox" className="mt-0.5 accent-red-500" checked={(settings as any)?.trashDayBeforeText !== false}
+            onChange={e => setSettings?.((prev: any) => ({ ...prev, trashDayBeforeText: e.target.checked }))} />
+          <span><span className="font-semibold text-white/90">Text customers the evening before</span>
+            <span className="block text-white/55 mt-0.5">One text after 5pm the day before.</span></span>
+        </label>
+      </Glass>
       {/* Owner request 2026-12-03: no checklist on trash can stops unless
           this is ticked (lib/trashChecklist.ts). Off by default. */}
       <Glass className="p-4" data-trash-checklist-setting>

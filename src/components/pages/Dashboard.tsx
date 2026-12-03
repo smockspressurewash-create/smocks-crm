@@ -22,7 +22,7 @@ import {
   Tooltip, ResponsiveContainer, Area, AreaChart, LineChart, Line,
   ComposedChart, Legend
 } from "recharts";
-import { fmt, uid, today, localDateStr, localDateKey, nextVisitBase, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, forecastFor, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, withTimeout, totalJobPhotoCount, desktopNotifsSupported, desktopNotifPermission, requestDesktopNotifPermission, computeNextRecurringDate, stripLegacyJobFields } from "../../lib/utils";
+import { clock12, fmt, uid, today, localDateStr, localDateKey, nextVisitBase, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, forecastFor, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, withTimeout, totalJobPhotoCount, desktopNotifsSupported, desktopNotifPermission, requestDesktopNotifPermission, computeNextRecurringDate, stripLegacyJobFields } from "../../lib/utils";
 // BLOCKER 5/9 (mobile round 9) — same robust crew-matching helper the
 // employee portal uses (tolerates object-shaped crew entries, stringified
 // JSON, casing, and the employees.id vs employees.user_id mismatch). Live
@@ -160,7 +160,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // "Today" consolidated at-a-glance card (crew status + jobs due today +
   // overdue invoices + low stock) — collapsible so it doesn't permanently
   // eat vertical space once the owner's checked it once each morning.
-  const [todayCardCollapsed, setTodayCardCollapsed] = useState(false);
+  // Starts folded on phones so My Work (what to do now) is near the top
+  // (owner request 2026-12-03: the phone app must not be overwhelming).
+  const [todayCardCollapsed, setTodayCardCollapsed] = useState(() => typeof window !== "undefined" && window.innerWidth < 768);
   const [previewInvoiceJob, setPreviewInvoiceJob] = useState<any>(null);
   const [desktopNotifDismissed, setDesktopNotifDismissed] = useState(false);
   // AUDIT ITEM 13 — an empty `employees` array on the very first render is
@@ -460,10 +462,10 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   const expiredEst = estimates.filter(e => e.status === "pending" && e.validUntil && daysSince(e.validUntil) > 0);
   if (expiredEst.length > 0) alerts.push({ key: "expired", icon: Clock, tone: "yellow", msg: expiredEst.length + " estimate" + (expiredEst.length !== 1 ? "s" : "") + " expired — send new quote", action: () => onNav("estimates") });
 
-  // Today's jobs reminder
+  // No "N jobs scheduled today" alert: the Today card and My Work already
+  // show today's jobs (owner request 2026-12-03: no repeats on one screen).
   const todayStr = today();
   const todayJobs = jobs.filter(j => j.scheduledDate === todayStr && j.status === "scheduled");
-  if (todayJobs.length > 0) alerts.push({ key: "today", icon: Calendar, tone: "blue", msg: todayJobs.length + " job" + (todayJobs.length !== 1 ? "s" : "") + " scheduled today — check route", action: () => onNav("jobs") });
 
   // Stale pipeline leads
   const staleLeads = jobs.filter(j => ["lead","contacted","estimate_sent"].includes(j.pipelineStage) && daysSince(j.stageChangedAt || j.scheduledDate || j.createdAt) >= 14);
@@ -939,7 +941,6 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // The day's stops in order, for the route steps on My Work.
   const ownerDayStops = [...ownerJobsToday].sort((a: any, b: any) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"));
   const ownerStopsDone = ownerDayStops.filter((j: any) => j.status === "completed").length;
-  const clock12 = (t?: string) => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ""); if (!m) return ""; const h = Number(m[1]); return `${((h + 11) % 12) + 1}:${m[2]} ${h < 12 ? "AM" : "PM"}`; };
   const directionsUrl = (addr?: string) => `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(addr || "")}`;
   // FIX 5 (mobile round 6) — "My Work": OTW/Running Late for the owner's own
   // active job, mirroring EmployeePortal.tsx's sendOtw/sendRunningLate (same
@@ -1095,7 +1096,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
       <Glass className="p-4">
         <button onClick={() => setTodayCardCollapsed(v => !v)} className="w-full flex items-center gap-2 mb-1 text-left">
           <Sun size={15} className="text-yellow-400 flex-shrink-0" />
-          <h3 className="font-semibold text-sm flex-1">Today</h3>
+          <h3 className="font-semibold text-sm flex-1">Today{todayCardCollapsed && <span className="ml-2 text-xs font-normal text-white/45">{todayJobsList.length} job{todayJobsList.length !== 1 ? "s" : ""} today</span>}</h3>
           <ChevronRight size={14} className={"text-white/40 transition-transform flex-shrink-0 " + (todayCardCollapsed ? "" : "rotate-90")} />
         </button>
         {!todayCardCollapsed && (
@@ -1533,8 +1534,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
                 : ((ownerActiveJob as any).serviceType || (ownerActiveJob as any).title || "Cleaning job")}
                 {Number(ownerActiveJob.amount) > 0 ? ` · ${fmt(Number(ownerActiveJob.amount))}` : ""}</div>
               {ownerActiveCustomer?.phone && <div className="text-white/50">📞 {ownerActiveCustomer.phone}</div>}
-              {(ownerActiveCustomer as any)?.gateCode && <div className="text-yellow-200/80">Gate code: {(ownerActiveCustomer as any).gateCode}</div>}
-              {(ownerActiveCustomer as any)?.hasDog && <div className="text-yellow-200/80">Dog on property{(ownerActiveCustomer as any).dogName ? `: ${(ownerActiveCustomer as any).dogName}` : ""}</div>}
+              {/* Trash can stops are curbside: no gate code or dog (owner request 2026-12-03). */}
+              {(ownerActiveJob as any).serviceCategory !== "trash_can" && (ownerActiveCustomer as any)?.gateCode && <div className="text-yellow-200/80">Gate code: {(ownerActiveCustomer as any).gateCode}</div>}
+              {(ownerActiveJob as any).serviceCategory !== "trash_can" && (ownerActiveCustomer as any)?.hasDog && <div className="text-yellow-200/80">Dog on property{(ownerActiveCustomer as any).dogName ? `: ${(ownerActiveCustomer as any).dogName}` : ""}</div>}
               {ownerActiveJob.notes && <div className="text-white/60 whitespace-pre-wrap"><span className="text-white/40">Job notes:</span> {ownerActiveJob.notes}</div>}
               {(ownerActiveCustomer as any)?.notes && <div className="text-white/60 whitespace-pre-wrap"><span className="text-white/40">Customer notes:</span> {(ownerActiveCustomer as any).notes}</div>}
               {(ownerActiveJob.tags || []).includes("Problem") && <div className="text-red-300">⚠️ A problem was reported on this job</div>}
@@ -1610,7 +1612,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               <div className="text-lg font-bold">{ownerHoursThisWeek.toFixed(1)}h</div>
             </div>
           </div>
-          {ownerJobsToday.length === 0 ? (
+          {/* Today's jobs are already listed in My Work above, so only list
+              them here when My Work isn't showing (no repeats). */}
+          {ownerActiveJob ? null : ownerJobsToday.length === 0 ? (
             <div className="text-[10px] text-white/30 text-center mt-2">Clock in for the day from My Work or the Jobs page to track your hours here.</div>
           ) : (
             <div className="mt-3 space-y-1.5">
