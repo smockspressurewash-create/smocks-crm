@@ -60,6 +60,7 @@ const DASH_POST_DEFAULTS = [
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
 import { skipVisitPlan } from "../../lib/skipVisit";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { jobPriceWithTax } from "../../lib/salesTax";
@@ -749,8 +750,12 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     "crew", "crewAssignedAt", "clockInAt", "lunchStartAt", "lunchMinutes", "lunchExceeded", "pipelineStage", "photos", "videos",
     "preChecklist", "duringChecklist", "postChecklist", "signOff", "commLog", "notes",
   ] as const;
-  const ownerUpdateJob = (jid: string, patch: any): Promise<any> => {
-    setJobs((prev: any[]) => prev.map((j: any) => j.id === jid ? { ...j, ...patch } : j));
+  const ownerUpdateJob = (jid: string, patchIn: any): Promise<any> => {
+    // A start/arrival status never flips a finished job back (lib/jobStatusGuard.ts).
+    const { rest: patch, guardedStatus } = splitGuardedStatus(patchIn);
+    setJobs((prev: any[]) => prev.map((j: any) => j.id === jid ? mergeGuarded(j, patchIn) : j));
+    if (guardedStatus) applyGuardedStatus(jid, guardedStatus).then(() => {}, () => {});
+    if (Object.keys(patch).length === 0) return Promise.resolve({ data: [{ id: jid }] });
     return (supabase as any).from("jobs").update(patch).eq("id", jid).select("id")
       .then(async (result: any) => {
         if (!result?.error && (!Array.isArray(result?.data) || result.data.length === 0)) {
@@ -792,7 +797,11 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   const ownerActiveJob = (() => {
     const candidates = ownerJobsToday.filter((j: any) => j.status !== "completed" && j.status !== "cancelled");
     if (candidates.length === 0) return null;
-    const inProgress = candidates.find((j: any) => j.status === "in_progress" || j.clockInAt);
+    // Current stop = one started today; an old "in progress" left open
+    // doesn't take over the card (it was stuck on a 9:17 AM stop all day).
+    const startedToday = (j: any) => { const t = Number(j.arrivedAt || j.clockInAt); return t > 0 && new Date(t).toDateString() === new Date().toDateString(); };
+    const inProgress = [...candidates].filter((j: any) => (j.status === "in_progress" || j.clockInAt) && startedToday(j))
+      .sort((a: any, b: any) => Number(b.arrivedAt || b.clockInAt || 0) - Number(a.arrivedAt || a.clockInAt || 0))[0];
     if (inProgress) return inProgress;
     return [...candidates].sort((a: any, b: any) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"))[0];
   })();

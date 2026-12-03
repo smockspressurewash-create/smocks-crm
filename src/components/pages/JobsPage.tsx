@@ -342,7 +342,9 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
       })
       .catch((e: any) => toast?.("Status changed here, but failed to save — " + (e?.message || "unknown error"), "red"));
   };
-  const statusPatch = (ns: string): Record<string, any> => ns === "completed" ? { status: ns, completedAt: new Date().toISOString() } : { status: ns };
+  // Moving a job out of Completed on purpose clears its finish time, which is
+  // what lets the reopen through (lib/jobStatusGuard.ts, migration 0109).
+  const statusPatch = (ns: string): Record<string, any> => ns === "completed" ? { status: ns, completedAt: new Date().toISOString() } : { status: ns, completedAt: null };
   const move = (jid, ns, extra: Record<string, any> = {}) => {
     const before = jobs.find(x => x.id === jid);
     saveJobStatus([jid], { ...statusPatch(ns), ...extra });

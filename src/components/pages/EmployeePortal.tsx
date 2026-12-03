@@ -33,6 +33,7 @@ import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethod
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
 import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
 import { autoChargeEligible } from "../../lib/autoCharge";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
 import { jobPriceWithTax } from "../../lib/salesTax";
 import { fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
 import { computeDiscountsTotal } from "../../lib/utils";
@@ -4003,7 +4004,9 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
       let succeeded = 0;
       for (const p of pending) {
         try {
-          const res = await withTimeout<any>((supabase as any).from("jobs").update(p.patch).eq("id", p.jobId).select("id"), 20000, "Offline sync");
+          const { rest: replayRest, guardedStatus: replayStatus } = splitGuardedStatus(p.patch as any);
+          if (replayStatus) await applyGuardedStatus(p.jobId, replayStatus);
+          const res = Object.keys(replayRest).length === 0 ? { data: [{ id: p.jobId }] } : await withTimeout<any>((supabase as any).from("jobs").update(replayRest).eq("id", p.jobId).select("id"), 20000, "Offline sync");
           if (!res?.error && res?.data?.length > 0) { clearPendingJobPatch(p.jobId); succeeded++; }
         } catch (e: any) {
           console.warn("[OfflineSync] failed to replay patch for job", p.jobId, ":", e?.message);
@@ -5025,8 +5028,13 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     // (including status/commLog) on a cans-not-out event.
     "inconvenienceFeeCharged", "inconvenienceFeeChargedAt", "inconvenienceFeePendingConfirmation",
   ] as const;
-  const updateJob = (jobId: string, patch: Partial<Job>): Promise<any> => {
-    setJobs(prev => prev.map(j => j.id === jobId ? { ...j, ...patch } : j));
+  const updateJob = (jobId: string, patchIn: Partial<Job>): Promise<any> => {
+    // A start/arrival status never flips a finished job back (lib/jobStatusGuard.ts).
+    const { rest: guardedRest, guardedStatus } = splitGuardedStatus(patchIn as any);
+    const patch = guardedRest as Partial<Job>;
+    setJobs(prev => prev.map(j => j.id === jobId ? mergeGuarded(j, patchIn as any) : j));
+    if (guardedStatus && (typeof navigator === "undefined" || navigator.onLine)) applyGuardedStatus(jobId, guardedStatus).then(() => {}, () => {});
+    if (Object.keys(patch).length === 0) return Promise.resolve({ data: [{ id: jobId }] });
     // Persist immediately rather than waiting on the 30s App-level auto-save —
     // the jobs-fetch poll below runs every 3s and merges Supabase's row straight
     // over local state, so anything not yet saved can get silently reverted by
