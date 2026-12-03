@@ -7,8 +7,9 @@
 // (see lib/utils.ts's buildOptimizedRoute), and the public signup link.
 import React, { useState, useEffect } from "react";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
-import { fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG } from "../../lib/utils";
+import { orderDayStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
+import { DEFAULT_CANS_NOT_OUT_TEXT } from "../../lib/cansNotOut";
 import { jobTaxSplit, taxOf, tolerantJobWrite } from "../../lib/jobWrite";
 import type { Job, Customer, AppSettings } from "../../types";
 import { supabase } from "../../lib/supabase";
@@ -403,7 +404,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const inputs = dayJobs.map(j => ({ id: j.id, ...(coords[j.id] || {}), scheduledTime: j.scheduledTime, estMinutes: ((j as any).cansCount || 1) * minutesPerCan }));
     // The saved order (by time) is the starting point for "saved" and for
     // optimizing around locked stops.
-    const savedOrder = [...inputs].sort((a, b) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"));
+    // A stop with no time goes where it fits on the map, not last.
+    const savedOrder = orderDayStops(inputs);
     const lockedHere = new Set(dayJobs.filter(j => routeLocks[j.customerId]).map(j => j.id));
     // Locked stops keep the spot they have on screen (after arrows / drag),
     // not their spot in the last saved order.
@@ -1063,7 +1065,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
               const projected = stops.every(s => s.projected);
               const cans = stops.reduce((n, s) => n + ((s.job as any).cansCount || 1), 0);
               const revenue = stops.reduce((n, s) => n + chargedOf(s.job), 0);
-              const ordered = [...stops].sort((a, b) => (a.job.scheduledTime || "99").localeCompare(b.job.scheduledTime || "99"));
+              // Driving order; a stop with no time is placed by location (orderDayStops).
+              const ordered = orderDayStops(stops.map(s => ({ ...s, scheduledTime: s.job.scheduledTime, lat: (s.job as any).lat, lng: (s.job as any).lng })));
               const showRoute = route && routeDate === date;
               return (
                 <div id="trash-day-detail" className="space-y-3 min-w-0 scroll-mt-20">
@@ -1491,6 +1494,13 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
           <span><span className="font-semibold text-white/90">Text customers the evening before</span>
             <span className="block text-white/55 mt-0.5">One text after 5pm the day before.</span></span>
         </label>
+        {/* Wording of the "Cans not out" text (lib/cansNotOut.ts). */}
+        <div data-cans-not-out-text>
+          <div className="text-xs font-semibold text-white/90">"Cans not out" text</div>
+          <div className="text-[11px] text-white/55 mb-1">Sent when the crew taps Cans not out. {"{first}"} = first name, {"{company}"} = your company.</div>
+          <textarea rows={3} className="w-full rounded-xl bg-black/40 border border-white/15 p-2 text-xs text-white" value={(settings as any)?.trashCansNotOutText ?? DEFAULT_CANS_NOT_OUT_TEXT}
+            onChange={e => setSettings?.((prev: any) => ({ ...prev, trashCansNotOutText: e.target.value }))} />
+        </div>
       </Glass>
       {/* Owner request 2026-12-03: no checklist on trash can stops unless
           this is ticked (lib/trashChecklist.ts). Off by default. */}

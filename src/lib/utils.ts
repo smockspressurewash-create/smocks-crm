@@ -1635,6 +1635,34 @@ export function orderStopsShortest<T extends { lat: number; lng: number }>(stops
 // address when there is one (else the best end of the route), is built
 // nearest-stop-first, and is then untangled (2-opt) until no swap of two
 // legs makes the total drive shorter.
+// A day's stops in the order they'll be driven (owner report 2026-12-03:
+// "David Geller, who I was supposed to see first, wasn't even on the list").
+// Stops with a time go by time. A stop with no time used to sort last (and
+// on a long day sat at the bottom of a scrolled list); now it goes where it
+// adds the least driving between the timed stops, using its map location.
+// Only a stop with no time and no location goes last.
+export function orderDayStops<T extends { scheduledTime?: string; lat?: number; lng?: number }>(stops: T[]): T[] {
+  const has = (j: T) => typeof j.lat === "number" && typeof j.lng === "number";
+  const timed = stops.filter(j => !!j.scheduledTime).sort((a, b) => String(a.scheduledTime).localeCompare(String(b.scheduledTime)));
+  const untimed = stops.filter(j => !j.scheduledTime);
+  const out: T[] = [...timed];
+  for (const j of untimed.filter(has)) {
+    const placed = out.filter(has);
+    if (placed.length === 0) { out.push(j); continue; }
+    const d = (a: T, b: T) => haversineMiles(a.lat as number, a.lng as number, b.lat as number, b.lng as number);
+    // Cost of putting j right before placed[i] (i = placed.length means at the end).
+    let best = 0, bestCost = Infinity;
+    for (let i = 0; i <= placed.length; i++) {
+      const prev = placed[i - 1], next = placed[i];
+      const cost = (prev ? d(prev, j) : 0) + (next ? d(j, next) : 0) - (prev && next ? d(prev, next) : 0);
+      if (cost < bestCost) { bestCost = cost; best = i; }
+    }
+    const at = best < placed.length ? out.indexOf(placed[best]) : out.length;
+    out.splice(at, 0, j);
+  }
+  return [...out, ...untimed.filter(j => !has(j))];
+}
+
 export function buildOptimizedRoute(
   jobs: Array<{ id: string; lat?: number; lng?: number; scheduledTime?: string; estMinutes: number }>,
   opts: { lunchMinutes?: number; lunchEarliestMinutes?: number; start?: { lat: number; lng: number } | null; keepOrder?: boolean } = {}

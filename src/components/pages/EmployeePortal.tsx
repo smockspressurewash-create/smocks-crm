@@ -30,6 +30,7 @@ import { PushOptInPrompt } from "../ui/PushOptInPrompt";
 import { sendPushNotification } from "../../lib/push";
 import { SopModal } from "../ui/SopModal";
 import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethods } from "../../lib/stripe";
+import { cansNotOut, cansNotOutDone } from "../../lib/cansNotOut";
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
 import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
 import { autoChargeEligible, chargeOnFinish } from "../../lib/autoCharge";
@@ -38,7 +39,7 @@ import { skipVisitPlan } from "../../lib/skipVisit";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer, nextVisitBookedOnServer } from "../../lib/jobStatusGuard";
 import { jobPriceWithTax } from "../../lib/salesTax";
-import { clock12, fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
+import { orderDayStops, clock12, fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
 import { computeDiscountsTotal } from "../../lib/utils";
 import { useOnlineStatus } from "../../hooks/useOnlineStatus";
 import { callModel, MODELS } from "../../lib/api";
@@ -1842,7 +1843,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     if (cancellingVisit) return;
     const name = customer ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim() : "This customer";
     const plan = skipVisitPlan(job);
-    if (!window.confirm(plan.nextDate ? `${name} cancelled today's visit? It's skipped (nothing charged) and their next visit stays booked for ${plan.nextDate}.` : `Cancel ${name}'s job? It's a one-time job, so it comes off the schedule.`)) return;
+    if (!window.confirm(plan.nextDate ? `Skip ${name}'s visit today? No text is sent, nothing is charged, and their next visit stays booked for ${plan.nextDate}.` : `Skip ${name}? It's a one-time job, so it comes off the schedule. No text is sent.`)) return;
     setCancellingVisit(true);
     try {
       const result = await withTimeout(Promise.resolve(onUpdateJob(plan.patch as any)), 45000, "Cancel visit save");
@@ -2545,22 +2546,21 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           <button onClick={() => { setReportProblemOpen(o => !o); setTextOpen(false); }} data-trash-problem className={bigBtn + " bg-red-950/30 border border-red-700/40 text-red-200"}>
             <AlertTriangle size={15} />Report problem
           </button>
-          {/* Cans-not-out fee (same action as the full screen's, chargeCansFee). */}
-          {!isPreview && effPerms.can_process_payments && customer && (
-            !customer.savedPaymentMethodId ? (
-              <div className="min-h-[52px] flex items-center justify-center px-2 rounded-2xl border border-white/10 text-[11px] text-white/45 text-center" data-trash-fee>No card on file — no cans-not-out fee</div>
-            ) : (job as any).inconvenienceFeeCharged ? (
-              <div className="min-h-[52px] flex items-center justify-center px-2 rounded-2xl border border-yellow-700/30 text-[11px] text-yellow-300 text-center" data-trash-fee>Cans-not-out fee charged ({fmt(Number((job as any).inconvenienceFeeCharged) || 0)})</div>
-            ) : (job as any).inconvenienceFeePendingConfirmation ? (
-              <div className="min-h-[52px] flex items-center justify-center px-2 rounded-2xl border border-yellow-700/30 text-[11px] text-yellow-300 text-center" data-trash-fee>Cans-not-out fee flagged for the owner</div>
+          {/* Cans not out: texts the customer (owner's wording) and, with a
+              card on file, charges the cans-not-out fee (lib/cansNotOut.ts). */}
+          {!isPreview && customer && (customer.phone || (effPerms.can_process_payments && customer.savedPaymentMethodId)) && (
+            cansNotOutDone(job) ? (
+              <div className="min-h-[52px] flex items-center justify-center px-2 rounded-2xl border border-yellow-700/30 text-[11px] text-yellow-300 text-center" data-trash-fee>Cans not out — sent{(job as any).inconvenienceFeeCharged ? ` (${fmt(Number((job as any).inconvenienceFeeCharged))} fee charged)` : ""}</div>
             ) : (
-              <button onClick={chargeCansFee} disabled={chargingFee} data-trash-fee className={bigBtn + " bg-orange-950/30 border border-orange-700/40 text-orange-200"}>
-                🗑 {chargingFee ? "Charging…" : "Cans not out"}
+              <button onClick={async () => { setChargingFee(true); try { await cansNotOut({ job, customer, settings, toast, saveJob: (p: any) => onUpdateJob(p), canCharge: effPerms.can_process_payments }); } finally { setChargingFee(false); } }} disabled={chargingFee} data-trash-fee data-trash-notout className={bigBtn + " bg-orange-950/30 border border-orange-700/40 text-orange-200"}>
+                🗑 {chargingFee ? "Sending…" : "Cans not out"}
               </button>
             )
           )}
-          <button onClick={cancelVisit} disabled={cancellingVisit} data-trash-cancel className={bigBtn + " col-span-2 bg-transparent border border-white/15 text-white/60"}>
-            <X size={15} />{cancellingVisit ? "Saving…" : "Customer cancelled"}
+          {/* Skip = the customer cancelled or rescheduled: this visit is
+              skipped, no text is sent, the next repeat stays booked. */}
+          <button onClick={cancelVisit} disabled={cancellingVisit} data-trash-cancel data-trash-skip className={bigBtn + " col-span-2 bg-transparent border border-white/15 text-white/70"}>
+            <X size={15} />{cancellingVisit ? "Saving…" : "Skip (cancelled / rescheduled)"}
           </button>
         </div>
       ) : (
@@ -8227,8 +8227,8 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                 is on the owner's Crew View map. */}
             {(() => {
               const routeJobs = myJobs
-                .filter((j: any) => j.scheduledDate === todayStr && j.status !== "cancelled" && typeof j.lat === "number" && typeof j.lng === "number")
-                .sort((a: any, b: any) => (a.scheduledTime || "").localeCompare(b.scheduledTime || ""));
+                .filter((j: any) => j.scheduledDate === todayStr && j.status !== "cancelled" && typeof j.lat === "number" && typeof j.lng === "number");
+              routeJobs.splice(0, routeJobs.length, ...orderDayStops(routeJobs));
               if (routeJobs.length === 0) return null;
               const mapsKey = settings.googleMapsKey || settings.mapsKey || "";
               if (!mapsKey) return null;
@@ -9049,7 +9049,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                         by time either. Untimed jobs (scheduledTime "") sort
                         to the end of their day, same convention already used
                         elsewhere in this file (e.g. findNextJob). */}
-                    <Group label="Today" jobs={[...todayGrp].sort((a, b) => (a.scheduledTime || "23:59").localeCompare(b.scheduledTime || "23:59"))} />
+                    <Group label="Today" jobs={orderDayStops(todayGrp)} />
                     <Group label="This Week" jobs={[...weekGrp].sort((a, b) => (a.scheduledDate + (a.scheduledTime || "23:59")).localeCompare(b.scheduledDate + (b.scheduledTime || "23:59")))} />
                     <Group label="Upcoming" jobs={[...upcomingGrp].sort((a, b) => (a.scheduledDate + (a.scheduledTime || "23:59")).localeCompare(b.scheduledDate + (b.scheduledTime || "23:59")))} collapsed={upcomingCollapsed} onToggle={() => setUpcomingCollapsed(c => !c)} />
                     <Group label="Past / Completed" jobs={earlierGrp.sort((a, b) => b.scheduledDate.localeCompare(a.scheduledDate))} collapsed={pastCollapsed} onToggle={() => setPastCollapsed(c => !c)} />
