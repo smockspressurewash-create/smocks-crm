@@ -183,5 +183,21 @@ const sameSet = (a, b) => a.length === b.length && [...a].map(x => x.id).sort().
     m.pickNextStop(fin, [fin, J("early", "08:30"), J("done", "09:20", "completed"), J("x", "09:40", "cancelled"), J("b", "10:00"), J("c", "09:50"), { ...J("tmrw", "09:10"), scheduledDate: "2099-01-01" }])?.id === "c");
 }
 
+// R36-R37 a stop with no time (owner report 2026-12-03: David Geller's stop
+// had no time and wasn't where it should be on the list)
+{
+  const york = { lat: 39.9626, lng: -76.7277 }, hbg = { lat: 40.2732, lng: -76.8867 };
+  const A = { id: "york1", scheduledTime: "09:00", ...york };
+  const B = { id: "hbg1", scheduledTime: "11:00", ...hbg };
+  const C = { id: "hbg2", scheduledTime: "11:30", lat: 40.2800, lng: -76.8800 };
+  const D = { id: "york-notime", scheduledTime: "", lat: 39.9650, lng: -76.7300 };
+  const E = { id: "nowhere", scheduledTime: "" };
+  const ids = m.orderDayStops([B, E, C, D, A]).map(x => x.id);
+  check("R36 every stop kept; a York stop with no time goes with the York stop, not after Harrisburg; no time + no location goes last",
+    ids.length === 5 && Math.abs(ids.indexOf("york-notime") - ids.indexOf("york1")) === 1 && ids.indexOf("york-notime") < ids.indexOf("hbg1") && ids[4] === "nowhere", ids);
+  const ids2 = m.orderDayStops([{ ...D, id: "d1" }, { ...hbg, id: "h", scheduledTime: "" }]).map(x => x.id);
+  check("R37 a day with no times at all still lists every stop", ids2.length === 2, ids2);
+}
+
 console.log(`\n${pass}/${pass + fail} passed`);
 process.exit(fail ? 1 : 0);

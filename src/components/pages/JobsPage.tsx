@@ -23,6 +23,7 @@ import {
 import { fmt, uid, today, localDateStr, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, weekdayLabels, computeNextRecurringDate, describeRecurringSchedule, isEmployeeUnavailable, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, withTimeout, getEffectiveRate, totalJobPhotoCount, stripLegacyJobFields, nextVisitBase,insertClientIdRowWithRetry, insertJobRequestSafely, buildJobCalendarDescription } from "../../lib/utils";
 const weatherRisk = (_dateStr: string): {icon: string; level: string; reason: string} | null => null;
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
+import { trashChecklistOff } from "../../lib/trashChecklist";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
@@ -1558,7 +1559,9 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
           const isBulkSel = bulkSelected.includes(j.id);
           const working = isOwnerWorkingOn(j);
           const onCrew = !!ownerEmp && crewIncludesEmployee(j.crew, ownerEmp.id, ownerEmp.user_id);
-          const ckTotal = (j.checklist || []).length;
+          // Trash can stops have no checklist unless it is turned on (lib/trashChecklist.ts).
+          const ckOff = trashChecklistOff(j, settings);
+          const ckTotal = ckOff ? 0 : (j.checklist || []).length;
           return (
             <Glass key={j.id} data-job-id={j.id} onClick={(e: any) => { if (!(e.target as HTMLElement).closest("button,a,input,select,textarea,label")) setDetailId(j.id); }} className={"p-5 transition-all relative overflow-hidden cursor-pointer " + (working ? "!border-green-600/50 " : "") + (isBulkSel ? "!border-purple-500/60 !bg-purple-950/10" : j.noShow ? "border-red-500/60 bg-red-950/20" : "hover:border-red-600/50") + (highlightId === j.id ? " ring-2 ring-red-500 shadow-[0_0_25px_rgba(239,68,68,0.65)]" : "")} onTouchStart={e => handleTouchStart(j.id, e)} onTouchEnd={e => handleTouchEnd(j.id, e, j)}>
               {/* Priority stripe */}
@@ -1691,7 +1694,7 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
 
               {/* Full checklist only while the owner is actually working this
                   job; otherwise one progress line (open the job for details). */}
-              {working ? (
+              {working && !ckOff ? (
                 <div className="mb-3"><div className="flex items-center justify-between text-xs text-white/60 mb-1.5"><span>Checklist</span><span>{dn}/{ckTotal}</span></div><div className="space-y-1.5 max-h-32 overflow-y-auto">{(j.checklist || []).map((ck, idx) => <label key={idx} className="flex items-center gap-2 text-sm cursor-pointer"><input type="checkbox" checked={ck.done} onChange={() => toggleCk(j.id, idx)} className="w-4 h-4 rounded accent-red-600" /><span className={ck.done ? "line-through text-white/40" : "text-white/80"}>{ck.label}</span></label>)}</div></div>
               ) : ckTotal > 0 ? (
                 <div className="mb-3 flex items-center gap-2 text-[11px] text-white/45"><span>Checklist {dn}/{ckTotal}</span><div className="flex-1 h-1 rounded-full bg-white/10 overflow-hidden"><div className="h-full bg-red-600/70" style={{ width: `${Math.round((dn / ckTotal) * 100)}%` }} /></div></div>
