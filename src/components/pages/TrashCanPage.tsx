@@ -1434,7 +1434,14 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
         const linkCards = async (apply: boolean) => {
           setCardLinkBusy(true);
           try {
-            const r = await matchStripeCards((trashCanCustomers as any[]).map(c => c.id), apply);
+            // Small batches: one big run could hit the server's time limit partway.
+            const ids = (trashCanCustomers as any[]).map(c => c.id);
+            const r: any = { stripeCustomers: 0, results: [] as any[] };
+            for (let i = 0; i < ids.length; i += 8) {
+              const part = await matchStripeCards(ids.slice(i, i + 8), apply);
+              r.stripeCustomers = part.stripeCustomers;
+              r.results.push(...part.results);
+            }
             setCardLink(r);
             if (apply) {
               const saved = r.results.filter(x => x.status === "match" && x.saved);
