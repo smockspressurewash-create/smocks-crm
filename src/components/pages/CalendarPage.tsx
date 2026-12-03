@@ -23,6 +23,7 @@ import {
 } from "recharts";
 import { fmt, uid, today, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, uploadJobMedia, makeMediaThumbnail } from "../../lib/utils";
 import { PLATFORM_META, publishOnePlatform } from "../../lib/socialPublish";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { twilioSend, sendEmail, logOutboundSmsToInbox, emailShell, emailButton } from "../../lib/messaging";
 import { sendPushNotification } from "../../lib/push";
@@ -205,8 +206,14 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
   const key = d => y + "-" + String(m + 1).padStart(2, "0") + "-" + String(d).padStart(2, "0");
   const tKey = today();
 
-  const updateJob = (jid: string, patch: any) => {
-    setJobs((prev: any[]) => prev.map(j => j.id === jid ? { ...j, ...patch } : j));
+  const updateJob = (jid: string, patchIn: any) => {
+    // A start/arrival status (the job window's "I'm Here") never flips a
+    // finished job back (lib/jobStatusGuard.ts): it is sent on its own and
+    // only applied when the job isn't completed or cancelled on the server.
+    const { rest: patch, guardedStatus } = splitGuardedStatus(patchIn);
+    if (guardedStatus) applyGuardedStatus(jid, guardedStatus).then((r: any) => { if (r?.error) toast?.("Failed to save the job status — " + r.error.message, "red"); }, () => {});
+    setJobs((prev: any[]) => prev.map(j => j.id === jid ? mergeGuarded(j, patchIn) : j));
+    if (Object.keys(patch).length === 0) return;
     // BLOCKER — this function only ever immediately wrote EMPLOYEE_OWNED_FIELDS
     // and crew below; everything else (paymentStatus/paymentType/
     // amountCollected, status, checklist, photos, notes, ...) relied on the

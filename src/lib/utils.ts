@@ -44,7 +44,15 @@ export const queueOfflineJobPatch = (jobId: string, patch: Record<string, unknow
   try {
     const existing = getPendingJobPatches();
     const idx = existing.findIndex(p => p.jobId === jobId);
-    if (idx >= 0) existing[idx] = { jobId, patch: { ...existing[idx].patch, ...patch }, queuedAt: Date.now() };
+    if (idx >= 0) {
+      // A finish (or cancel) queued earlier is never undone by a start/arrival
+      // status queued after it (same rule as lib/jobStatusGuard.ts).
+      const prevStatus = existing[idx].patch?.status;
+      const merged: Record<string, unknown> = { ...existing[idx].patch, ...patch };
+      const reopen = Object.prototype.hasOwnProperty.call(patch, "completedAt") && patch.completedAt === null;
+      if ((prevStatus === "completed" || prevStatus === "cancelled") && (patch.status === "in_progress" || patch.status === "scheduled") && !reopen) merged.status = prevStatus;
+      existing[idx] = { jobId, patch: merged, queuedAt: Date.now() };
+    }
     else existing.push({ jobId, patch, queuedAt: Date.now() });
     localStorage.setItem(PENDING_JOB_SYNC_KEY, JSON.stringify(existing));
   } catch { /* localStorage unavailable — the offline edit still lives in in-memory jobs state for this session */ }

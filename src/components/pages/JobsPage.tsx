@@ -22,6 +22,7 @@ import {
 } from "recharts";
 import { fmt, uid, today, localDateStr, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, weekdayLabels, computeNextRecurringDate, describeRecurringSchedule, isEmployeeUnavailable, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, withTimeout, getEffectiveRate, totalJobPhotoCount, stripLegacyJobFields, nextVisitBase,insertClientIdRowWithRetry, insertJobRequestSafely, buildJobCalendarDescription } from "../../lib/utils";
 const weatherRisk = (_dateStr: string): {icon: string; level: string; reason: string} | null => null;
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
@@ -446,9 +447,16 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
     }
   };
   const toggleCk = (jid, idx) => setJobs(jobs.map(j => j.id === jid ? { ...j, checklist: (j.checklist || []).map((c, i) => i === idx ? { ...c, done: !c.done } : c) } : j));
-  const updateJob = (jid, patch) => {
+  const updateJob = (jid, patchIn) => {
+    // A start/arrival status (the job window's "I'm Here") never flips a
+    // finished job back (lib/jobStatusGuard.ts): it is sent on its own and
+    // only applied when the job isn't completed or cancelled on the server.
+    const { rest: patch, guardedStatus } = splitGuardedStatus(patchIn);
+    if (guardedStatus) applyGuardedStatus(jid, guardedStatus).then((r: any) => { if (r?.error) toast?.("Failed to save the job status — " + r.error.message, "red"); }, () => {});
+
     const oldJob = jobs.find(j => j.id === jid);
-    setJobs(jobs.map(j => j.id === jid ? { ...j, ...patch } : j));
+    setJobs(jobs.map(j => j.id === jid ? mergeGuarded(j, patchIn) : j));
+    if (Object.keys(patch).length === 0) return;
     // FIX 7 — write the WHOLE patch immediately, unconditionally. This used to
     // only push specific field categories (clock/lunch, crew, photos) right
     // away and leave everything else (notes, scheduledTime, equipmentChecked,

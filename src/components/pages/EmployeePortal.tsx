@@ -5334,7 +5334,11 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     // is what makes "changes for a job were not saved" while offline
     // become "saved offline — synced automatically at 4:32pm" instead.
     if (typeof navigator !== "undefined" && !navigator.onLine) {
-      queueOfflineJobPatch(jobId, patch);
+      // BUG FIX (audit 2026-12-03) — the start status was left out of the
+      // offline queue, so "I'm here" tapped offline never set the job in
+      // progress. Queue it too; the replay below still sends it guarded, so
+      // it can't undo a finish.
+      queueOfflineJobPatch(jobId, guardedStatus ? { ...patch, status: guardedStatus } : patch);
       setPendingSyncCount(getPendingJobPatches().length);
       return Promise.resolve({ queuedOffline: true });
     }

@@ -21,6 +21,7 @@ import {
   ComposedChart, Legend
 } from "recharts";
 import { fmt, uid, today, localDateStr, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, compressImageFile, mediaSrc, dataUrlToBlob, uploadJobMedia } from "../../lib/utils";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { twilioSend, sendEmail, emailShell, logOutboundSmsToInbox } from "../../lib/messaging";
 import { seedWeather } from "../../lib/weather";
@@ -156,10 +157,17 @@ export function CrewView({ jobs = [], setJobs, customers = [], employees = [], t
   // like it worked (local state updated) but silently reverted on the next
   // poll since the server row never changed — and never reached the
   // employee portal or the owner's other views either.
-  const updateJob = (jid: string, patch: any) => {
-    setJobs((prev: any[]) => prev.map(j => j.id === jid ? { ...j, ...patch } : j));
-    (supabase as any).from("jobs").update(patch).eq("id", jid)
-      .then((r: any) => { if (r?.error) { console.error("[CrewView] updateJob failed:", r.error.message); toast?.("Failed to save — " + r.error.message, "red"); } })
+  const updateJob = (jid: string, patchIn: any) => {
+    // A start/arrival status (the job window's "I'm Here") never flips a
+    // finished job back (lib/jobStatusGuard.ts): it is sent on its own and
+    // only applied when the job isn't completed or cancelled on the server.
+    const { rest: patch, guardedStatus } = splitGuardedStatus(patchIn);
+    if (guardedStatus) applyGuardedStatus(jid, guardedStatus).then((r: any) => { if (r?.error) toast?.("Failed to save the job status — " + r.error.message, "red"); }, () => {});
+    setJobs((prev: any[]) => prev.map(j => j.id === jid ? mergeGuarded(j, patchIn) : j));
+    if (Object.keys(patch).length === 0) return;
+    // .select("id") so a save the server silently skipped (0 rows, CLAUDE.md) is reported too.
+    (supabase as any).from("jobs").update(patch).eq("id", jid).select("id")
+      .then((r: any) => { if (r?.error) { console.error("[CrewView] updateJob failed:", r.error.message); toast?.("Failed to save — " + r.error.message, "red"); } else if (!Array.isArray(r?.data) || r.data.length === 0) { console.error("[CrewView] updateJob matched 0 rows"); toast?.("Failed to save — the server didn't confirm the update", "red"); } })
       .catch((e: any) => { console.error("[CrewView] updateJob threw:", e?.message); toast?.("Failed to save — " + (e?.message || "unknown error"), "red"); });
   };
   // FIX 8 — phase-aware so a tick actually lands in whichever of
