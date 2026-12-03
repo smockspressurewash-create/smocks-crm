@@ -1758,6 +1758,11 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               settings={settings as any}
               setEstimates={setEstimates}
               employeeName={ownerEmp?.firstName || (settings as any).ownerName || "Owner"}
+              // BUG FIX (audit 2026-12-03) — a repeating cleaning job finished
+              // from here with Complete Job never booked its next visit (only
+              // trash stops did, and only the My Work card's own Finish button
+              // did for cleaning jobs). Every repeating job books it now.
+              onJobCompleted={(done: any) => { if (done.isRecurring) ownerBookNextVisit(done); }}
               // Owner request 2026-12-03: the trash stop screen's one-tap
               // Finish does what "Finish job" on My Work does — books the
               // next visit, texts the next stop "on my way", charges the
