@@ -78,6 +78,7 @@ import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
 import { LiveMap } from "../ui/LiveMap";
 import { supabase } from "../../lib/supabase";
+import { trashChecklistOff } from "../../lib/trashChecklist";
 
 // FIX 8 — same default checklist items JobDetailModal.tsx/EmployeePortal.tsx
 // fall back to when a job's preChecklist/duringChecklist/postChecklist are
@@ -404,14 +405,18 @@ export function CrewView({ jobs = [], setJobs, customers = [], employees = [], t
         // EmployeePortal.tsx's own `job.preChecklist?.length ? ... : DEFAULTS`
         // pattern so a freshly-scheduled, not-yet-touched job still shows its
         // real checklist instead of "0/0."
-        const allChecklistItems = [
+        // Owner request 2026-12-03: trash can stops have no checklist unless
+        // it's turned on in Trash Cans → Settings (lib/trashChecklist.ts).
+        const ckOff = trashChecklistOff(j, settings);
+        const allChecklistItems = ckOff ? [] : [
           ...(j.preChecklist?.length ? j.preChecklist : CREW_PRE_DEFAULTS).map((it: any, i: number) => ({ ...it, _phase: "preChecklist" as const, _idx: i })),
           ...(j.duringChecklist?.length ? j.duringChecklist : CREW_DURING_DEFAULTS).map((it: any, i: number) => ({ ...it, _phase: "duringChecklist" as const, _idx: i })),
           ...(j.postChecklist?.length ? j.postChecklist : CREW_POST_DEFAULTS).map((it: any, i: number) => ({ ...it, _phase: "postChecklist" as const, _idx: i })),
           ...(j.checklist || []).map((it: any, i: number) => ({ ...it, _phase: "checklist" as const, _idx: i })),
         ];
         const doneCount = allChecklistItems.filter((ck: any) => ck.done).length;
-        const pct = allChecklistItems.length ? Math.round((doneCount / allChecklistItems.length) * 100) : 0;
+        // No checklist (trash stop, checklists off) never holds up "Mark complete".
+        const pct = ckOff ? 100 : allChecklistItems.length ? Math.round((doneCount / allChecklistItems.length) * 100) : 0;
         const videoCount = (j.videos || []).length;
         const isClockedIn = !!j.clockInAt;
         const liveHrs = isClockedIn ? ((Date.now() - j.clockInAt) / 3600000) : 0;
@@ -494,6 +499,7 @@ export function CrewView({ jobs = [], setJobs, customers = [], employees = [], t
 
           {/* Checklist — always visible regardless of job status (scheduled, in_progress, completed) */}
           {<div className="px-4 pb-4">
+            {!ckOff && <>
             <div className="flex items-center justify-between mb-2">
               <div className="text-[11px] text-white/50 uppercase tracking-wider">Checklist</div>
               <div className="text-[11px] font-semibold">{pct}% done</div>
@@ -510,6 +516,7 @@ export function CrewView({ jobs = [], setJobs, customers = [], employees = [], t
                 </label>
               ))}
             </div>
+            </>}
 
             {/* Photos quick-add */}
             <div className="mt-3 grid grid-cols-2 gap-2">

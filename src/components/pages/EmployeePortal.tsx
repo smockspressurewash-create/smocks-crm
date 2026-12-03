@@ -32,7 +32,10 @@ import { SopModal } from "../ui/SopModal";
 import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethods } from "../../lib/stripe";
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
 import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
-import { autoChargeEligible } from "../../lib/autoCharge";
+import { autoChargeEligible, chargeOnFinish } from "../../lib/autoCharge";
+import { trashChecklistOff } from "../../lib/trashChecklist";
+import { skipVisitPlan } from "../../lib/skipVisit";
+import { calendarCheckSoon } from "../../lib/calendarSync";
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
 import { jobPriceWithTax } from "../../lib/salesTax";
 import { fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
@@ -403,7 +406,7 @@ const ARRIVAL_PROMPT_RADIUS_METERS = 150;
 // streamlined, mobile-optimized job view a field employee sees (sign-off,
 // checklist with photo upload, clock in/out — no admin fields) instead of
 // opening the full JobDetailModal for a job the OWNER is personally working.
-export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, companyName = "the company", onComplete, perms: permsOverride, maxLunchMinutes = 30, onJobCompleted, googleMapsKey = "", paidLunchBreaks = false, signOffDisclaimer = "", settings = {} as AppSettings, setEstimates = (() => {}) as any, setCustomers = (() => {}) as any, nextJob = null, nextJobCustomer = null, onUpdateOtherJob, laterJobsToday = [], onArrived, autoComplete = false, employeeName = "", employeeEmail = "", isPreview = false, employees = [] as Employee[], chemicals = [] as any[], busyDates = [] as string[] }: {
+export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, companyName = "the company", onComplete, perms: permsOverride, maxLunchMinutes = 30, onJobCompleted, googleMapsKey = "", paidLunchBreaks = false, signOffDisclaimer = "", settings = {} as AppSettings, setEstimates = (() => {}) as any, setCustomers = (() => {}) as any, nextJob = null, nextJobCustomer = null, onUpdateOtherJob, laterJobsToday = [], onArrived, autoComplete = false, employeeName = "", employeeEmail = "", isPreview = false, employees = [] as Employee[], chemicals = [] as any[], busyDates = [] as string[], isOwnerSelf = false }: {
   job: Job; customer?: Customer; onBack: () => void;
   onUpdateJob: (patch: Partial<Job>) => void | Promise<any>; toast: (msg: string, tone?: any) => void;
   companyName?: string; onComplete?: () => void; perms?: Record<string, boolean>; maxLunchMinutes?: number;
@@ -423,8 +426,24 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   // stand-in for "view the calendar" without pulling the full jobs array
   // into this component.
   busyDates?: string[];
+  // True when the owner opened this from his own home page (Dashboard.tsx).
+  // Owner request 2026-12-03: the trash stop Finish button then skips the
+  // "a job was completed" email to the owner, who just finished it himself.
+  isOwnerSelf?: boolean;
 }) {
   const effPerms = { ...DEFAULT_PERMISSIONS, ...(permsOverride || {}) };
+  // Owner request 2026-12-03 (Will, trash can routes on his phone: the job
+  // screen had "all this extra stuff" and was slow to use). Trash can stops
+  // get a slim screen: who/where, a few facts, big buttons, and a one-tap
+  // Finish. Everything else is still there, folded under "More".
+  // Cleaning jobs keep the full screen below exactly as it was.
+  const compactTrash = job.serviceCategory === "trash_can";
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [fastFinishing, setFastFinishing] = useState(false);
+  const [cancellingVisit, setCancellingVisit] = useState(false);
+  const [textOpen, setTextOpen] = useState(false);
+  const [textBody, setTextBody] = useState("");
+  const [sendingText, setSendingText] = useState(false);
   const [addCardOpen, setAddCardOpen] = useState(false);
   // Tracks whether the Add Card modal was opened from the in-flow payment
   // step (as opposed to the profile-level "Add Card on File" button) — lets
@@ -570,6 +589,12 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   // "Complete" directly on a Today-tab job card rather than going through
   // View Details first).
   useEffect(() => {
+    // Owner request 2026-12-03: "Complete" on a trash stop's card goes
+    // straight to the one-tap Finish (with its confirm), not the long wizard.
+    if (autoComplete && compactTrash && job.status !== "completed" && job.status !== "cancelled") {
+      setTimeout(() => fastFinishTrash(), 0);
+      return;
+    }
     if (autoComplete && job.status !== "completed") {
       setCompleteStep("review");
       setPaidChoice("");
@@ -1472,7 +1497,11 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   const preItems = job.preChecklist?.length ? job.preChecklist : PRE_DEFAULTS;
   const durItems = job.duringChecklist?.length ? job.duringChecklist : DURING_DEFAULTS;
   const postItems = job.postChecklist?.length ? job.postChecklist : POST_DEFAULTS;
-  const allItems = [...preItems, ...durItems, ...postItems];
+  // Owner request 2026-12-03: no checklist on trash can stops unless it's
+  // turned on (Trash Cans → Settings). Then nothing is shown, asked for or
+  // counted; checklist data already on the job stays untouched.
+  const hideChecklist = trashChecklistOff(job, settings);
+  const allItems = hideChecklist ? [] : [...preItems, ...durItems, ...postItems];
   const allDone = allItems.length > 0 && allItems.every(i => i.done);
 
   // "Complete Job" flow — review status, collect payment info, finalize.
@@ -1578,9 +1607,11 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     }
   };
 
-  const finalizeCompletion = async (paymentStatus: "Paid" | "Pending", method?: string, invoiceSent?: boolean) => {
+  // Hours worked, written when a job is finished. Shared by the Complete Job
+  // wizard and the trash stop's one-tap Finish (owner request 2026-12-03).
+  const finishTimePatch = (): { hrs: number; patch: Partial<Job> } => {
     let hrs = Number(job.loggedHours) || 0;
-    const patch: Partial<Job> = { status: "completed", completedAt: new Date().toISOString(), pipelineStage: paymentStatus === "Paid" ? "paid" : "completed" };
+    const patch: Partial<Job> = {};
     if (job.clockInAt) {
       const lunchMs = paidLunchBreaks ? 0 : (job.lunchMinutes || 0) * 60000;
       const added = Math.round((Date.now() - job.clockInAt - lunchMs) / 36000) / 100;
@@ -1609,6 +1640,50 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
       console.warn("[FinalizeCompletion] job", job.id, "completed with no clockInAt/arrivedAt on file — loggedHours defaulting to 0; hours won't be accurate for this job.");
       patch.loggedHours = 0;
     }
+    return { hrs, patch };
+  };
+
+  // FEATURE 3 (mobile round 7) — the owner previously got NO email at all
+  // when a job finished (only an end-of-day rollup, hours-only, no
+  // checklist/signature/photos). Best-effort, non-blocking — a failed
+  // notification email must never stop the completion flow itself.
+  const emailOwnerJobDone = (patch: Partial<Job>) => {
+    (async () => {
+      const ownerEmail = settings?.myEmail || settings?.companyEmail;
+      if (!ownerEmail) return;
+      const completedJob = { ...job, ...patch } as any;
+      const allChecklist = [...(completedJob.preChecklist || []), ...(completedJob.duringChecklist || []), ...(completedJob.postChecklist || []), ...(completedJob.checklist || [])];
+      const ckDone = allChecklist.filter((c: any) => c.done).length;
+      const empName = employeeName || "A crew member";
+      const companyName = settings?.companyName || "Crew Boss";
+      const photoCount = totalJobPhotoCount(completedJob);
+      const beforeAfterThumbs = (completedJob.photos || []).slice(0, 4).filter((p: any) => p.url || p.dataUrl)
+        .map((p: any) => `<img src="${mediaSrc(p.url, p.dataUrl)}" alt="${p.type || "photo"}" style="width:100px;height:100px;object-fit:cover;border-radius:8px;margin:0 6px 6px 0" />`).join("");
+      const sigImg = (job.signOff?.sigUrl || job.signOff?.sigData) ? `<img src="${mediaSrc(job.signOff.sigUrl, job.signOff.sigData)}" alt="signature" style="max-width:260px;background:#fff;border-radius:6px;padding:6px;margin-top:4px" />` : "";
+      const payStatus = completedJob.paymentStatus || "Unpaid";
+      const rows = `
+        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Technician</span><strong>${empName}</strong></div>
+        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Address</span><strong>${job.address || ""}</strong></div>
+        ${hideChecklist ? "" : `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Checklist completed</span><strong>${ckDone}/${allChecklist.length}</strong></div>`}
+        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Payment status</span><strong>${payStatus}${patch.paymentType ? " (" + patch.paymentType + ")" : ""}</strong></div>
+        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Amount</span><strong>${fmt(patch.amountCollected ?? job.amount ?? 0)}</strong></div>
+        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Photos attached</span><strong>${photoCount}</strong></div>
+      `;
+      const customerLine = customer ? `<p>Customer: <b>${customer.firstName} ${customer.lastName}</b></p>` : "";
+      const notesHtml = job.notes ? `<p><b>Notes:</b> ${job.notes}</p>` : "";
+      const sigHtml = job.signOff ? `<p><b>Signed by:</b> ${job.signOff.signerName || "customer"}${sigImg}</p>` : "<p style=\"color:#999\">No customer sign-off collected.</p>";
+      const photosHtml = beforeAfterThumbs ? `<p><b>Photos:</b></p><div>${beforeAfterThumbs}</div>` : "";
+      sendEmail(settings as any, {
+        to: ownerEmail, subject: `Job completed — ${empName} — ${job.address || ""}`,
+        body: emailShell(settings, "Job Completed", `<p>${empName} just completed a job.</p>${customerLine}${rows}${notesHtml}${sigHtml}${photosHtml}`),
+      }).catch((e: any) => console.warn("[Complete Job] owner summary email failed:", e?.message));
+    })();
+  };
+
+  const finalizeCompletion = async (paymentStatus: "Paid" | "Pending", method?: string, invoiceSent?: boolean) => {
+    const timed = finishTimePatch();
+    const hrs = timed.hrs;
+    const patch: Partial<Job> = { status: "completed", completedAt: new Date().toISOString(), pipelineStage: paymentStatus === "Paid" ? "paid" : "completed", ...timed.patch };
     if (paymentStatus === "Paid") {
       patch.paymentType = (method as any) || "Cash";
       patch.paymentStatus = "Paid";
@@ -1623,42 +1698,11 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     // calendar sync) is best-effort — a throw in there must never block the
     // screen from advancing to the summary.
     try { onJobCompleted?.({ ...job, ...patch } as Job); } catch (e) { console.warn("[Complete Job] onJobCompleted callback failed:", e); }
-    // FEATURE 3 (mobile round 7) — the owner previously got NO email at all
-    // when a job finished (only an end-of-day rollup, hours-only, no
-    // checklist/signature/photos). Best-effort, non-blocking — a failed
-    // notification email must never stop the completion flow itself.
-    // Skipped entirely in the owner's read-only "Team Portal" preview
-    // (isPreview) so walking through the wizard there doesn't fire a real
-    // "job completed" email about a completion that was never actually saved.
-    if (!isPreview) (async () => {
-      const ownerEmail = settings?.myEmail || settings?.companyEmail;
-      if (!ownerEmail) return;
-      const completedJob = { ...job, ...patch } as any;
-      const allChecklist = [...(completedJob.preChecklist || []), ...(completedJob.duringChecklist || []), ...(completedJob.postChecklist || []), ...(completedJob.checklist || [])];
-      const ckDone = allChecklist.filter((c: any) => c.done).length;
-      const empName = employeeName || "A crew member";
-      const companyName = settings?.companyName || "Crew Boss";
-      const photoCount = totalJobPhotoCount(completedJob);
-      const beforeAfterThumbs = (completedJob.photos || []).slice(0, 4).filter((p: any) => p.url || p.dataUrl)
-        .map((p: any) => `<img src="${mediaSrc(p.url, p.dataUrl)}" alt="${p.type || "photo"}" style="width:100px;height:100px;object-fit:cover;border-radius:8px;margin:0 6px 6px 0" />`).join("");
-      const sigImg = (job.signOff?.sigUrl || job.signOff?.sigData) ? `<img src="${mediaSrc(job.signOff.sigUrl, job.signOff.sigData)}" alt="signature" style="max-width:260px;background:#fff;border-radius:6px;padding:6px;margin-top:4px" />` : "";
-      const rows = `
-        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Technician</span><strong>${empName}</strong></div>
-        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Address</span><strong>${job.address || ""}</strong></div>
-        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Checklist completed</span><strong>${ckDone}/${allChecklist.length}</strong></div>
-        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Payment status</span><strong>${patch.paymentStatus}${patch.paymentType ? " (" + patch.paymentType + ")" : ""}</strong></div>
-        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Amount</span><strong>${fmt(patch.amountCollected ?? job.amount ?? 0)}</strong></div>
-        <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #eee"><span>Photos attached</span><strong>${photoCount}</strong></div>
-      `;
-      const customerLine = customer ? `<p>Customer: <b>${customer.firstName} ${customer.lastName}</b></p>` : "";
-      const notesHtml = job.notes ? `<p><b>Notes:</b> ${job.notes}</p>` : "";
-      const sigHtml = job.signOff ? `<p><b>Signed by:</b> ${job.signOff.signerName || "customer"}${sigImg}</p>` : "<p style=\"color:#999\">No customer sign-off collected.</p>";
-      const photosHtml = beforeAfterThumbs ? `<p><b>Photos:</b></p><div>${beforeAfterThumbs}</div>` : "";
-      sendEmail(settings as any, {
-        to: ownerEmail, subject: `Job completed — ${empName} — ${job.address || ""}`,
-        body: emailShell(settings, "Job Completed", `<p>${empName} just completed a job.</p>${customerLine}${rows}${notesHtml}${sigHtml}${photosHtml}`),
-      }).catch((e: any) => console.warn("[Complete Job] owner summary email failed:", e?.message));
-    })();
+    // Owner email about the finished job (emailOwnerJobDone above). Skipped
+    // entirely in the owner's read-only "Team Portal" preview (isPreview) so
+    // walking through the wizard there doesn't fire a real "job completed"
+    // email about a completion that was never actually saved.
+    if (!isPreview) emailOwnerJobDone(patch);
     // FEATURE — "text... once the job is finished." OTW/Running Late/
     // Arrived already text the customer at each stage; completion was the
     // one stage with no customer-facing text at all (only the owner-facing
@@ -1693,6 +1737,134 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     } catch (e: any) {
       console.error("[Complete Job] — error:", e?.message || e);
       toast("Completed locally, but the server didn't confirm — " + (e?.message || "check connection"), "red");
+    }
+  };
+
+  // FEATURE (round 13, item 22) — trash-can jobs only: bill an
+  // inconvenience fee when the cans aren't out (button below, and on the
+  // compact trash stop screen).
+  const chargeCansFee = async () => {
+    if (!customer) return;
+    const feeName = (settings as any)?.trashCanInconvenienceFeeName || "Cans Not Out Fee";
+    const feeAmount = Number((settings as any)?.trashCanInconvenienceFeeAmount) || 15;
+    if (!confirm(`Charge ${customer.firstName} ${fmt(feeAmount)} for "${feeName}" (cans not out)?`)) return;
+    setChargingFee(true);
+    // FEATURE (round 15) — this used to just SET the "charged"
+    // fields and log a note without ever moving any money. Now:
+    // auto-charge the saved card if one's on file (same
+    // customer?.savedPaymentMethodId && customer?.stripeCustomerId
+    // gate used above for Add Card on File / job payment), and if
+    // there's no card (or the charge throws), fall through to
+    // flagging it for the owner via inconvenienceFeePendingConfirmation
+    // instead of silently doing nothing.
+    const canChargeSavedCard = !!(customer?.savedPaymentMethodId && customer?.stripeCustomerId);
+    let charged = false;
+    if (canChargeSavedCard) {
+      try {
+        await chargeSavedPaymentMethod(customer.stripeCustomerId!, customer.savedPaymentMethodId!, Math.round(feeAmount * 100), "usd", feeName, undefined, (job as any).owner_id);
+        charged = true;
+        // BUG FIX (audit 2026-11-17) — the card was charged but if the
+        // job save failed nobody knew, so the fee could be charged
+        // again. Wait for the save and warn when it didn't land.
+        let saveRes: any = null;
+        try {
+          saveRes = await onUpdateJob({ inconvenienceFeeCharged: feeAmount, inconvenienceFeeChargedAt: new Date().toISOString(), inconvenienceFeePendingConfirmation: false, commLog: [...(job.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: `🗑 Cans not out — charged ${feeName} (${fmt(feeAmount)})` }] } as any);
+        } catch (se: any) { saveRes = { error: se }; }
+        if (customer.phone) twilioSend(settings as any, customer.phone, `Hi ${customer.firstName}, we stopped by for your trash can cleaning but your cans weren't out, so a ${fmt(feeAmount)} ${feeName.toLowerCase()} was charged to your card on file. — ${(settings as any)?.companyName || "Crew Boss"}`).catch(() => {});
+        if (saveRes?.error) toast(`Charged ${fmt(feeAmount)}, but not recorded on the job — ${saveRes.error?.message || "save failed"}. Tell the office so it isn't charged twice.`, "yellow");
+        else toast(`Charged ${fmt(feeAmount)} ✓`, "green");
+      } catch (e: any) {
+        toast(`Charge failed — ${e?.message || "unknown error"} — flagging for the owner to collect`, "red");
+      }
+    }
+    if (!charged) {
+      onUpdateJob({ inconvenienceFeePendingConfirmation: true, commLog: [...(job.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: `🗑 Cans not out — ${canChargeSavedCard ? "charge failed, " : "no card on file, "}flagged ${feeName} (${fmt(feeAmount)}) for the owner to collect` }] } as any);
+      if (!canChargeSavedCard) toast(`No card on file — ${feeName} flagged for the owner to collect`, "yellow");
+    }
+    setChargingFee(false);
+  };
+
+  // ── Trash stop actions (owner request 2026-12-03) ─────────────────────────
+  // One-tap Finish for a trash can stop: one confirm, then the stop is saved
+  // as completed (with hours if clocked in) and the same follow-ups the
+  // Complete Job wizard runs happen on their own — next visit booked
+  // (onJobCompleted), card charged when "Charge the card on file when a
+  // stop is finished" is on (lib/autoCharge.ts chargeOnFinish, the same rule
+  // the wizard and the owner's My Work Finish use), and the next customer
+  // texted that you're on the way (sendAutoOnMyWay). The long wizard (payment
+  // questions, tip, invoice) is still under More for when it's wanted.
+  const fastFinishTrash = async () => {
+    if (fastFinishing || job.status === "completed" || job.status === "cancelled") return;
+    const who = customer ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim() : (job.address || "this");
+    if (!window.confirm(`Finish ${who}'s stop?`)) return;
+    setFastFinishing(true);
+    try {
+      const timed = finishTimePatch();
+      // Sales tax: a job priced without it gets it now, same as the wizard.
+      const priced = jobPriceWithTax(job, settings);
+      const paid = String((job as any).paymentStatus || "").toLowerCase() === "paid";
+      const patch: Partial<Job> = { ...(priced.jobPatch || {}), status: "completed", completedAt: new Date().toISOString(), pipelineStage: paid ? "paid" : "completed", ...timed.patch };
+      const result = await withTimeout(Promise.resolve(onUpdateJob(patch)), 45000, "Finish stop save");
+      if (result?.error) { toast("Couldn't finish this stop — " + (result.error.message || "check connection"), "red"); return; }
+      const done = { ...job, ...patch } as Job;
+      haptic([15, 60, 15]);
+      toast("✅ Stop finished", "green");
+      try { onJobCompleted?.(done); } catch (e) { console.warn("[Finish stop] onJobCompleted callback failed:", e); }
+      if (!isPreview && !isOwnerSelf) emailOwnerJobDone(patch);
+      if (!isPreview && effPerms.can_process_payments) {
+        await chargeOnFinish({ job: done, customer, settings, toast, saveJob: (id: string, p: Partial<Job>) => id === job.id ? onUpdateJob(p) : onUpdateOtherJob?.(id, p) });
+      }
+      sendAutoOnMyWay({ finished: job, next: nextJob, customer: nextJobCustomer, settings, toast, logOnNextJob: onUpdateOtherJob, isPreview });
+      if (onComplete) onComplete(); else onBack();
+    } catch (e: any) {
+      console.error("[Finish stop] — error:", e?.message || e);
+      toast("Couldn't finish this stop — " + (e?.message || "unknown error"), "red");
+    } finally {
+      setFastFinishing(false);
+    }
+  };
+
+  // Customer cancelled: a repeating stop skips just this visit (next one
+  // stays booked), a one-time job is cancelled. Nothing is charged
+  // (lib/skipVisit.ts, the same rule as My Work's "Customer cancelled").
+  const cancelVisit = async () => {
+    if (cancellingVisit) return;
+    const name = customer ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim() : "This customer";
+    const plan = skipVisitPlan(job);
+    if (!window.confirm(plan.nextDate ? `${name} cancelled today's visit? It's skipped (nothing charged) and their next visit stays booked for ${plan.nextDate}.` : `Cancel ${name}'s job? It's a one-time job, so it comes off the schedule.`)) return;
+    setCancellingVisit(true);
+    try {
+      const result = await withTimeout(Promise.resolve(onUpdateJob(plan.patch as any)), 45000, "Cancel visit save");
+      if (result?.error) { toast("Couldn't save — " + (result.error.message || "check connection"), "red"); return; }
+      if (isOwnerSelf) calendarCheckSoon();
+      toast(plan.nextDate ? `${name}'s visit skipped — next ${plan.nextDate} ✓` : `${name}'s job cancelled ✓`, "green");
+      onBack();
+    } catch (e: any) {
+      toast("Couldn't save — " + (e?.message || "unknown error"), "red");
+    } finally {
+      setCancellingVisit(false);
+    }
+  };
+
+  // Text the customer from the business number (logged in the Inbox and on
+  // the job), like "Text customer" on My Work.
+  const sendCustomerText = async () => {
+    const body = textBody.trim();
+    if (!body) { toast("Type a message first", "yellow"); return; }
+    if (!customer?.phone) { toast("No phone number on file for this customer", "red"); return; }
+    if (typeof navigator !== "undefined" && !navigator.onLine) { toast("No internet connection — try again once you're back online.", "red"); return; }
+    setSendingText(true);
+    try {
+      await withTimeout(twilioSend(settings as any, customer.phone, body), 15000, "Customer text");
+      logOutboundSmsToInbox({ contactName: `${customer.firstName} ${customer.lastName}`, contactPhone: customer.phone, customerId: customer.id, body }).catch(() => {});
+      onUpdateJob({ commLog: [...(job.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: `💬 Texted customer: ${body}` }] });
+      toast(`✅ Text sent to ${customer.firstName || "customer"}`, "green");
+      setTextBody(""); setTextOpen(false);
+    } catch (e: any) {
+      console.error("[TextCustomer] — error:", e?.message || e);
+      toast(`❌ Failed to send — ${e?.message || "reason unknown"}`, "red");
+    } finally {
+      setSendingText(false);
     }
   };
 
@@ -1833,12 +2005,14 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             <>
               <Glass className="p-4 !bg-black/40 space-y-2.5">
                 <div className="text-xs text-white/50 uppercase tracking-wider font-semibold mb-1">Status Check</div>
+                {!hideChecklist && (
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-white/70">Checklist</span>
                   <span className={checklistRemaining === 0 ? "text-green-400 font-semibold" : "text-yellow-400 font-semibold"}>
                     {allItems.length - checklistRemaining}/{allItems.length} done
                   </span>
                 </div>
+                )}
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-white/70">Customer sign-off</span>
                   <span className={job.signOff ? "text-green-400 font-semibold" : "text-yellow-400 font-semibold"}>
@@ -2300,9 +2474,138 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     );
   }
 
+  // ── Compact trash stop screen (owner request 2026-12-03) ─────────────────
+  // Slim, phone-first: who and where (with one-tap Directions), a row of
+  // facts, notes, then big thumb-sized buttons. Everything else on the full
+  // screen is still there under "More".
+  const showMore = !compactTrash || moreOpen;
+  const clock12 = (t?: string) => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ""); if (!m) return t || ""; const h = Number(m[1]); return `${((h + 11) % 12) + 1}:${m[2]} ${h < 12 ? "AM" : "PM"}`; };
+  const trashActive = job.status !== "completed" && job.status !== "cancelled";
+  const trashPrice = compactTrash ? jobPriceWithTax(job, settings).total : 0;
+  const trashCans = Number((job as any).cansCount) || 1;
+  const trashName = customer ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim() : "";
+  const bigBtn = "min-h-[52px] w-full min-w-0 flex items-center justify-center gap-2 px-3 py-3 rounded-2xl text-sm font-semibold text-center transition active:scale-[0.98] disabled:opacity-50";
+  const factChip = "px-2.5 py-1.5 rounded-xl bg-white/5 border border-white/10 max-w-full break-words";
+  const compactTrashBlock = !compactTrash ? null : (
+    <div className="space-y-3" data-trash-compact>
+      {job.address && (
+        <a href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(job.address)}&travelmode=driving`} target="_blank" rel="noopener noreferrer" data-trash-directions
+          className={bigBtn + " bg-blue-600 hover:bg-blue-500 text-white"}>
+          <Navigation size={16} />Directions
+        </a>
+      )}
+      <div className="flex flex-wrap gap-1.5 text-xs" data-trash-facts>
+        <span className={factChip + " text-white/85"}>🗑 {trashCans} can{trashCans !== 1 ? "s" : ""}</span>
+        {trashPrice > 0 && <span className={factChip + " text-green-300 font-semibold"}>{fmt(trashPrice)}</span>}
+        {customer?.phone && <a href={"tel:" + customer.phone} className={factChip + " text-blue-300 flex items-center gap-1"}><Phone size={12} />{customer.phone}</a>}
+        {customer?.gateCode && <span className={factChip + " text-yellow-200"}>🔐 Gate {customer.gateCode}</span>}
+        {customer?.hasDog && <span className={factChip + " text-orange-200"}>🐕 Dog{customer.dogName ? `: ${customer.dogName}` : ""}</span>}
+      </div>
+      {(job.notes || (customer as any)?.notes || job.internalNotes) && (
+        <div className="rounded-2xl bg-white/5 border border-white/10 p-3 space-y-1.5 text-[13px] text-white/80 break-words" data-trash-notes>
+          {job.notes && <div className="whitespace-pre-wrap"><span className="text-white/40">Job notes: </span>{job.notes}</div>}
+          {(customer as any)?.notes && <div className="whitespace-pre-wrap"><span className="text-white/40">Customer notes: </span>{(customer as any).notes}</div>}
+          {job.internalNotes && <div className="whitespace-pre-wrap"><span className="text-white/40">Site notes: </span>{job.internalNotes}</div>}
+        </div>
+      )}
+      {(job.tags || []).includes("Problem") && <div className="text-xs text-red-300">⚠️ A problem was reported on this job</div>}
+      {trashActive ? (
+        <div className="grid grid-cols-2 gap-2" data-trash-actions>
+          {!job.arrivedAt ? (
+            <button onClick={markArrived} data-trash-start className={bigBtn + " col-span-2 bg-white/10 border border-white/20 text-white"}>
+              <MapPin size={16} />Start (I'm here)
+            </button>
+          ) : (
+            <div className="col-span-2 text-center text-xs text-green-300 py-1">✓ Arrived {new Date(job.arrivedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</div>
+          )}
+          <button onClick={fastFinishTrash} disabled={fastFinishing} data-trash-finish className={bigBtn + " col-span-2 !min-h-[60px] !text-base bg-green-600 hover:bg-green-500 text-white"}>
+            <CheckCircle size={18} />{fastFinishing ? "Finishing…" : "Finish job"}
+          </button>
+          {(customer?.phone || customer?.email) && (
+            <button onClick={() => { if (window.confirm(`Text ${customer?.firstName || "the customer"} that you're on the way?`)) sendOtw(); }} disabled={sendingOtw} data-trash-otw className={bigBtn + " bg-blue-950/40 border border-blue-700/40 text-blue-200"}>
+              <Navigation size={15} />{sendingOtw ? "Sending…" : "On My Way"}
+            </button>
+          )}
+          {customer?.phone && (
+            <button onClick={() => { setTextOpen(o => !o); setReportProblemOpen(false); }} data-trash-text className={bigBtn + " bg-white/5 border border-white/15 text-white/85"}>
+              💬 Text customer
+            </button>
+          )}
+          <button onClick={() => { setReportProblemOpen(o => !o); setTextOpen(false); }} data-trash-problem className={bigBtn + " bg-red-950/30 border border-red-700/40 text-red-200"}>
+            <AlertTriangle size={15} />Report problem
+          </button>
+          {/* Cans-not-out fee (same action as the full screen's, chargeCansFee). */}
+          {!isPreview && effPerms.can_process_payments && customer && (
+            !customer.savedPaymentMethodId ? (
+              <div className="min-h-[52px] flex items-center justify-center px-2 rounded-2xl border border-white/10 text-[11px] text-white/45 text-center" data-trash-fee>No card on file — no cans-not-out fee</div>
+            ) : (job as any).inconvenienceFeeCharged ? (
+              <div className="min-h-[52px] flex items-center justify-center px-2 rounded-2xl border border-yellow-700/30 text-[11px] text-yellow-300 text-center" data-trash-fee>Cans-not-out fee charged ({fmt(Number((job as any).inconvenienceFeeCharged) || 0)})</div>
+            ) : (job as any).inconvenienceFeePendingConfirmation ? (
+              <div className="min-h-[52px] flex items-center justify-center px-2 rounded-2xl border border-yellow-700/30 text-[11px] text-yellow-300 text-center" data-trash-fee>Cans-not-out fee flagged for the owner</div>
+            ) : (
+              <button onClick={chargeCansFee} disabled={chargingFee} data-trash-fee className={bigBtn + " bg-orange-950/30 border border-orange-700/40 text-orange-200"}>
+                🗑 {chargingFee ? "Charging…" : "Cans not out"}
+              </button>
+            )
+          )}
+          <button onClick={cancelVisit} disabled={cancellingVisit} data-trash-cancel className={bigBtn + " col-span-2 bg-transparent border border-white/15 text-white/60"}>
+            <X size={15} />{cancellingVisit ? "Saving…" : "Customer cancelled"}
+          </button>
+        </div>
+      ) : (
+        <button onClick={() => (onComplete ? onComplete() : onBack())} data-trash-back className={bigBtn + " bg-green-900/30 border border-green-700/30 text-green-300"}>
+          <ChevronLeft size={15} />Back to stops
+        </button>
+      )}
+      {textOpen && trashActive && (
+        <div className="rounded-2xl bg-white/5 border border-white/15 p-3 space-y-2" data-trash-text-box>
+          <textarea value={textBody} onChange={e => setTextBody(e.target.value)} rows={3} placeholder={`Message to ${customer?.firstName || "the customer"}…`}
+            className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-sm text-white placeholder-white/30 resize-none focus:outline-none focus:border-white/30" />
+          <div className="flex gap-2">
+            <button disabled={sendingText} onClick={sendCustomerText} className="flex-1 min-h-[44px] rounded-xl bg-blue-600 text-white text-sm font-semibold disabled:opacity-50">{sendingText ? "Sending…" : "Send text"}</button>
+            <button onClick={() => { setTextOpen(false); setTextBody(""); }} className="px-4 min-h-[44px] rounded-xl text-sm text-white/50">Cancel</button>
+          </div>
+        </div>
+      )}
+      {reportProblemOpen && trashActive && (
+        <div className="rounded-2xl bg-red-950/20 border border-red-700/40 p-3 space-y-2" data-trash-problem-box>
+          <textarea value={reportProblemText} onChange={e => setReportProblemText(e.target.value)} rows={3} placeholder="What's wrong? (cans not out, gate locked, damage…)"
+            className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-sm text-white placeholder-white/30 resize-none focus:outline-none focus:border-red-700/60" />
+          <div className="flex gap-2">
+            <button disabled={sendingReportProblem} onClick={sendReportProblem} className="flex-1 min-h-[44px] rounded-xl bg-red-700 text-white text-sm font-semibold disabled:opacity-50">{sendingReportProblem ? "Sending…" : "Send to owner"}</button>
+            <button onClick={() => { setReportProblemOpen(false); setReportProblemText(""); }} className="px-4 min-h-[44px] rounded-xl text-sm text-white/50">Cancel</button>
+          </div>
+        </div>
+      )}
+      <button onClick={() => setMoreOpen(o => !o)} data-trash-more aria-expanded={moreOpen}
+        className="w-full flex items-center justify-between gap-2 px-4 py-3 rounded-2xl bg-white/5 border border-white/10 text-sm text-white/75">
+        <span className="min-w-0 text-left">More <span className="text-white/40 text-xs">(photos, payment steps, running late, notes…)</span></span>
+        <ChevronRight size={16} className={"flex-shrink-0 transition-transform " + (moreOpen ? "rotate-90" : "")} />
+      </button>
+    </div>
+  );
+
   return (
     <div className="h-dvh h-screen overflow-y-auto bg-black text-white pb-24">
       {/* Header */}
+      {compactTrash ? (
+        <div className="sticky top-0 z-20 bg-black/95 border-b border-red-900/30 px-3 py-2.5 flex items-center gap-2" data-trash-header>
+          <button onClick={onBack} aria-label="Back" className="p-2 rounded-xl hover:bg-white/10 text-white/60 hover:text-white -ml-1 flex-shrink-0">
+            <ChevronLeft size={22} />
+          </button>
+          <div className="flex-1 min-w-0">
+            <div className="font-semibold text-base truncate">{trashName || job.address || "Trash can stop"}</div>
+            <div className="text-xs text-white/50 truncate">{job.scheduledTime ? clock12(job.scheduledTime) + " · " : ""}{job.address}</div>
+          </div>
+          <div className={"px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wide flex-shrink-0 " +
+            (job.status === "completed" ? "bg-green-900/40 text-green-300" :
+             job.status === "in_progress" ? "bg-yellow-900/40 text-yellow-300" :
+             job.status === "cancelled" ? "bg-white/10 text-white/50" :
+             "bg-blue-900/40 text-blue-300")}>
+            {(job.status || "").replace("_", " ")}
+          </div>
+        </div>
+      ) : (
       <div className="sticky top-0 z-20 bg-black/95 border-b border-red-900/30 px-4 py-3 flex items-center gap-3">
         <button onClick={onBack} className="p-2 rounded-xl hover:bg-white/10 text-white/60 hover:text-white -ml-2">
           <ChevronLeft size={20} />
@@ -2318,6 +2621,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           {(job.status || "").replace("_", " ")}
         </div>
       </div>
+      )}
 
       {/* FEATURE — "employees should see who else is working with them on
           each job." job.crew is a list of employee ids/entries; resolve
@@ -2381,8 +2685,10 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           </Glass>
         )}
 
-        {/* Customer info */}
-        {customer ? (
+        {compactTrashBlock}
+
+        {/* Customer info (the compact trash screen shows it in its header) */}
+        {compactTrash ? null : customer ? (
           <Glass className="p-4 !bg-black/40">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-full bg-gradient-to-br from-red-600 to-red-900 flex items-center justify-center font-bold flex-shrink-0">
@@ -2412,10 +2718,10 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           </Glass>
         ) : null}
 
-        <StreetViewThumb address={job.address} apiKey={googleMapsKey} />
+        {showMore && <StreetViewThumb address={job.address} apiKey={googleMapsKey} />}
 
         {/* Job notes — set by the owner when scheduling, editable anytime in JobDetailModal */}
-        {job.notes && (
+        {!compactTrash && job.notes && (
           <Glass className="p-4 !bg-blue-950/15 !border-blue-700/25">
             <div className="text-xs text-blue-400/80 uppercase tracking-wider mb-1 font-semibold flex items-center gap-1"><FileText size={11} />Job Notes</div>
             <div className="text-sm text-white/80">{job.notes}</div>
@@ -2426,7 +2732,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             photos, or videos — to job orders that employees can see. For
             example, a commercial job may have a five-page PDF." Read-only
             here — attaching/removing is owner-only, in JobDetailModal. */}
-        {(job.attachments || []).filter((a: any) => a.url).length > 0 && (
+        {showMore && (job.attachments || []).filter((a: any) => a.url).length > 0 && (
           <Glass className="p-4 !bg-black/40">
             <div className="text-xs text-white/60 uppercase tracking-wider mb-2 flex items-center gap-1"><FileText size={11} />Work Order Attachments</div>
             <div className="space-y-1.5">
@@ -2443,7 +2749,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         )}
 
         {/* Required equipment & chemicals — confirm before starting */}
-        {hasRequiredGear && (
+        {showMore && hasRequiredGear && (
           <Glass className={"p-4 " + (job.equipmentChecked ? "!bg-green-950/20 !border-green-700/30" : "!bg-yellow-950/15 !border-yellow-700/30")}>
             <div className="text-xs text-white/60 uppercase tracking-wider mb-2 flex items-center gap-1">
               <CheckSquare size={12} />Required Equipment & Chemicals
@@ -2486,7 +2792,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         )}
 
         {/* Running Late — proactively warn the customer (and owner) on any active job. */}
-        {job.status !== "completed" && job.status !== "cancelled" && (customer?.phone || customer?.email) && (
+        {showMore && job.status !== "completed" && job.status !== "cancelled" && (customer?.phone || customer?.email) && (
           <Glass className="p-3 !bg-orange-950/15 !border-orange-700/30">
             {runningLateOpen ? (
               <div className="space-y-3">
@@ -2567,7 +2873,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         )}
 
         {/* On My Way — send channel choice, never silently defaults away from the chosen channel */}
-        {job.status !== "completed" && job.status !== "cancelled" && (customer?.phone || customer?.email) && (
+        {!compactTrash && job.status !== "completed" && job.status !== "cancelled" && (customer?.phone || customer?.email) && (
           <Glass className="p-3 !bg-blue-950/15 !border-blue-700/30">
             {otwOpen ? (
               <div className="space-y-3">
@@ -2623,7 +2929,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             customer record so the owner sees it immediately. Not shown in
             the owner's read-only preview (isPreview) or without Stripe
             configured. */}
-        {!isPreview && effPerms.can_process_payments && !!settings?.stripePublishableKey && customer && (
+        {showMore && !isPreview && effPerms.can_process_payments && !!settings?.stripePublishableKey && customer && (
           <Glass className="p-3 !bg-emerald-950/15 !border-emerald-700/30">
             <button onClick={() => setAddCardOpen(true)} className="w-full flex items-center justify-center gap-1.5 py-1.5 text-xs text-emerald-300 hover:text-emerald-200 transition">
               <CreditCard size={12} />
@@ -2636,7 +2942,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             when the employee arrives and the cans aren't out, charging the
             customer's card on file directly via Stripe. ITEMS 3/5 — gated
             behind can_process_payments, same as Add Card on File above. */}
-        {!isPreview && effPerms.can_process_payments && job.serviceCategory === "trash_can" && job.status !== "completed" && job.status !== "cancelled" && customer && (
+        {!compactTrash && !isPreview && effPerms.can_process_payments && job.serviceCategory === "trash_can" && job.status !== "completed" && job.status !== "cancelled" && customer && (
           <Glass className="p-3 !bg-red-950/15 !border-red-700/30">
             {!customer.savedPaymentMethodId ? (
               <div className="text-[11px] text-white/40 text-center py-1">No card on file — add one above to enable the inconvenience fee.</div>
@@ -2647,45 +2953,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             ) : (
               <button
                 disabled={chargingFee}
-                onClick={async () => {
-                  const feeName = (settings as any)?.trashCanInconvenienceFeeName || "Cans Not Out Fee";
-                  const feeAmount = Number((settings as any)?.trashCanInconvenienceFeeAmount) || 15;
-                  if (!confirm(`Charge ${customer.firstName} ${fmt(feeAmount)} for "${feeName}" (cans not out)?`)) return;
-                  setChargingFee(true);
-                  // FEATURE (round 15) — this used to just SET the "charged"
-                  // fields and log a note without ever moving any money. Now:
-                  // auto-charge the saved card if one's on file (same
-                  // customer?.savedPaymentMethodId && customer?.stripeCustomerId
-                  // gate used above for Add Card on File / job payment), and if
-                  // there's no card (or the charge throws), fall through to
-                  // flagging it for the owner via inconvenienceFeePendingConfirmation
-                  // instead of silently doing nothing.
-                  const canChargeSavedCard = !!(customer?.savedPaymentMethodId && customer?.stripeCustomerId);
-                  let charged = false;
-                  if (canChargeSavedCard) {
-                    try {
-                      await chargeSavedPaymentMethod(customer.stripeCustomerId!, customer.savedPaymentMethodId!, Math.round(feeAmount * 100), "usd", feeName, undefined, (job as any).owner_id);
-                      charged = true;
-                      // BUG FIX (audit 2026-11-17) — the card was charged but if the
-                      // job save failed nobody knew, so the fee could be charged
-                      // again. Wait for the save and warn when it didn't land.
-                      let saveRes: any = null;
-                      try {
-                        saveRes = await onUpdateJob({ inconvenienceFeeCharged: feeAmount, inconvenienceFeeChargedAt: new Date().toISOString(), inconvenienceFeePendingConfirmation: false, commLog: [...(job.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: `🗑 Cans not out — charged ${feeName} (${fmt(feeAmount)})` }] } as any);
-                      } catch (se: any) { saveRes = { error: se }; }
-                      if (customer.phone) twilioSend(settings as any, customer.phone, `Hi ${customer.firstName}, we stopped by for your trash can cleaning but your cans weren't out, so a ${fmt(feeAmount)} ${feeName.toLowerCase()} was charged to your card on file. — ${(settings as any)?.companyName || "Crew Boss"}`).catch(() => {});
-                      if (saveRes?.error) toast(`Charged ${fmt(feeAmount)}, but not recorded on the job — ${saveRes.error?.message || "save failed"}. Tell the office so it isn't charged twice.`, "yellow");
-                      else toast(`Charged ${fmt(feeAmount)} ✓`, "green");
-                    } catch (e: any) {
-                      toast(`Charge failed — ${e?.message || "unknown error"} — flagging for the owner to collect`, "red");
-                    }
-                  }
-                  if (!charged) {
-                    onUpdateJob({ inconvenienceFeePendingConfirmation: true, commLog: [...(job.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: `🗑 Cans not out — ${canChargeSavedCard ? "charge failed, " : "no card on file, "}flagged ${feeName} (${fmt(feeAmount)}) for the owner to collect` }] } as any);
-                    if (!canChargeSavedCard) toast(`No card on file — ${feeName} flagged for the owner to collect`, "yellow");
-                  }
-                  setChargingFee(false);
-                }}
+                onClick={chargeCansFee}
                 className="w-full flex items-center justify-center gap-1.5 py-1.5 text-xs text-red-300 hover:text-red-200 transition disabled:opacity-40"
               >
                 <AlertTriangle size={12} />{chargingFee ? "Charging…" : `Cans Not Out — Charge Inconvenience Fee`}
@@ -2762,9 +3030,10 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             customer contact info at all — it goes to the owner, not the
             customer — so it's available on any active job regardless of
             whether the customer has a phone/email on file. */}
-        {job.status !== "completed" && job.status !== "cancelled" && (
+        {showMore && job.status !== "completed" && job.status !== "cancelled" && (
           <Glass className="p-3 !bg-red-950/15 !border-red-700/30">
-            {reportProblemOpen ? (
+            {/* The compact trash screen has its own Report problem button. */}
+            {!compactTrash && (reportProblemOpen ? (
               <div className="space-y-3">
                 <div className="text-xs font-semibold text-red-300">Report a Problem to the Owner</div>
                 <textarea
@@ -2788,14 +3057,14 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
               <button onClick={() => setReportProblemOpen(true)} className="w-full flex items-center justify-center gap-1.5 py-1.5 text-xs text-red-300 hover:text-red-200 transition">
                 <AlertTriangle size={12} />Report Problem
               </button>
-            )}
+            ))}
             {/* FEATURE — "if the job didn't go well, don't send a review
                 request." Independent of the report-problem text box above —
                 usable even without filing a written report. */}
             <button
               disabled={savingSkipReview}
               onClick={toggleSkipReviewRequest}
-              className={"w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] mt-1 pt-1.5 border-t border-red-700/20 transition disabled:opacity-40 " + ((job as any).skipReviewRequest ? "text-yellow-300 hover:text-yellow-200" : "text-white/40 hover:text-white/70")}
+              className={"w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] transition disabled:opacity-40 " + (compactTrash ? "" : "mt-1 pt-1.5 border-t border-red-700/20 ") + ((job as any).skipReviewRequest ? "text-yellow-300 hover:text-yellow-200" : "text-white/40 hover:text-white/70")}
             >
               {(job as any).skipReviewRequest ? "✓ Review request won't be sent for this job (tap to undo)" : "Don't send a review request after this job"}
             </button>
@@ -2805,7 +3074,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         {/* FEATURE — "mark not completed / partially complete (e.g. ran out
             of chemicals at 90%) with a reason, optionally message the
             customer, and pick a reschedule day." */}
-        {job.status !== "completed" && job.status !== "cancelled" && (
+        {showMore && job.status !== "completed" && job.status !== "cancelled" && (
           <Glass className="p-3 !bg-orange-950/15 !border-orange-700/30">
             {rescheduleOpen ? (
               <div className="space-y-3">
@@ -2865,7 +3134,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         )}
 
         {/* I'm Here — mark arrival at this job location (active/today jobs only) */}
-        {job.status !== "completed" && (
+        {!compactTrash && job.status !== "completed" && (
           <Glass className={"p-4 " + (job.arrivedAt ? "!bg-green-950/20 !border-green-700/40" : "!bg-black/40")}>
             <div className="flex items-center justify-between">
               <div>
@@ -2901,7 +3170,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         {/* FEATURE (owner request) — the job's line items (typed on a work
             order or copied from the accepted estimate) with each line's
             description, so the crew knows exactly what to do. No prices. */}
-        {Array.isArray((job as any).lineItems) && (job as any).lineItems.length > 0 && (
+        {showMore && Array.isArray((job as any).lineItems) && (job as any).lineItems.length > 0 && (
           <Glass className="p-4 !bg-black/40" data-crew-lines>
             <div className="text-xs text-white/60 uppercase tracking-wider mb-2 flex items-center gap-1"><ClipboardList size={12} />What to do</div>
             <div className="space-y-1.5">
@@ -2914,7 +3183,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             </div>
           </Glass>
         )}
-        {job.isWorkOrder && Array.isArray(job.photoRequirements) && job.photoRequirements.length > 0 && (
+        {showMore && job.isWorkOrder && Array.isArray(job.photoRequirements) && job.photoRequirements.length > 0 && (
           <Glass className="p-4 !bg-purple-950/10 !border-purple-700/30">
             <div className="text-xs text-purple-300 uppercase tracking-wider mb-1 flex items-center gap-1">
               <FileText size={12} />Work Order Requirements
@@ -2971,6 +3240,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           </Glass>
         )}
 
+        {showMore && (
         <Glass className="p-4 !bg-black/40">
           <div className="text-xs text-white/60 uppercase tracking-wider mb-3 flex items-center gap-1">
             <Image size={12} />Photos & Videos
@@ -3070,8 +3340,11 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             </div>
           )}
         </Glass>
+        )}
 
-        {/* Checklists */}
+        {/* Checklists — none on trash can stops unless turned on
+            (owner request 2026-12-03, lib/trashChecklist.ts) */}
+        {showMore && !hideChecklist && (
         <Glass className="p-4 !bg-black/40">
           <div className="flex items-center justify-between mb-3">
             <div className="text-xs text-white/60 uppercase tracking-wider flex items-center gap-1">
@@ -3170,9 +3443,10 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             myEmployeeId={myEmployeeIdForChecklist}
           />
         </Glass>
+        )}
 
         {/* Customer sign-off */}
-        {job.signOff && (
+        {showMore && job.signOff && (
           <Glass className="p-4 !bg-green-950/20 !border-green-700/30">
             <div className="flex items-center gap-2 mb-1">
               <CheckCircle size={14} className="text-green-400" />
@@ -3186,7 +3460,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             <div className="text-[10px] text-white/30 mt-1">{new Date(job.signOff.timestamp).toLocaleString()}</div>
           </Glass>
         )}
-        {job.status === "completed" ? (
+        {!showMore || job.status === "cancelled" && compactTrash ? null : job.status === "completed" ? (
           onComplete && (
             <button onClick={onComplete}
               className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-green-900/30 hover:bg-green-800/40 border border-green-700/30 text-green-300 text-sm font-semibold transition">
@@ -3201,13 +3475,13 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
               </GBtn>
             )}
             <GBtn onClick={startCompleteFlow} className="w-full !justify-center !py-3 !bg-gradient-to-r !from-green-700 !to-green-900 !border-green-600/50">
-              <CheckCircle size={16} />Complete Job
+              <CheckCircle size={16} />{compactTrash ? "Finish with payment / sign-off steps" : "Complete Job"}
             </GBtn>
           </div>
         )}
 
         {/* Internal notes */}
-        {job.internalNotes && (
+        {!compactTrash && job.internalNotes && (
           <Glass className="p-4 !bg-yellow-950/20 !border-yellow-700/30">
             <div className="text-xs text-yellow-400/80 uppercase tracking-wider mb-1 font-semibold">📋 Site Notes</div>
             <div className="text-sm text-white/80">{job.internalNotes}</div>
@@ -3215,7 +3489,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         )}
 
         {/* Notes — view existing always, add only if permitted */}
-        {(effPerms.can_add_notes || (job.commLog || []).length > 0) && (
+        {showMore && (effPerms.can_add_notes || (job.commLog || []).length > 0) && (
           <Glass className="p-4 !bg-black/40">
             {effPerms.can_add_notes && (
               <>
@@ -6628,7 +6902,9 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     const customer = findCustomer(job.customerId);
     const preItems = job.preChecklist?.length ? job.preChecklist : PRE_DEFAULTS;
     const postItems = job.postChecklist?.length ? job.postChecklist : POST_DEFAULTS;
-    const allItems = [...preItems, ...(job.duringChecklist?.length ? job.duringChecklist : DURING_DEFAULTS), ...postItems];
+    // Owner request 2026-12-03: no checklist bar on trash can stops unless
+    // checklists are turned on for them (lib/trashChecklist.ts).
+    const allItems = trashChecklistOff(job, settings) ? [] : [...preItems, ...(job.duringChecklist?.length ? job.duringChecklist : DURING_DEFAULTS), ...postItems];
     const doneCount = allItems.filter(i => i.done).length;
     // BUG 4 — read/write the parent-hoisted picker state so it survives the
     // frequent re-renders that otherwise remounted this card and flashed it shut.
@@ -7437,7 +7713,8 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                 const loggedHoursToday = Math.round(todaysJobs.reduce((s, j) => s + (Number(j.loggedHours) || 0), 0) * 100) / 100;
                 const hours = loggedHoursToday > 0 ? loggedHoursToday : finalHours;
                 const pay = Math.round(hours * (myEmployee?.hourlyRate || 0) * 100) / 100;
-                const allCk = todaysJobs.flatMap(j => [...(j.preChecklist || []), ...(j.duringChecklist || []), ...(j.postChecklist || []), ...(j.checklist || [])]);
+                // Trash can stops with checklists off aren't counted (owner request 2026-12-03).
+                const allCk = todaysJobs.filter(j => !trashChecklistOff(j, settings)).flatMap(j => [...(j.preChecklist || []), ...(j.duringChecklist || []), ...(j.postChecklist || []), ...(j.checklist || [])]);
                 const ckDone = allCk.filter((c: any) => c.done).length;
                 const ckRate = allCk.length > 0 ? Math.round((ckDone / allCk.length) * 100) : 100;
                 const revenueToday = completedToday.reduce((s, j) => s + (Number(j.amount) || 0), 0);
@@ -7786,7 +8063,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                 const label = cust ? `${cust.firstName} ${cust.lastName}`.trim() : (j.address || "Job");
                 if (j.noShow) digestFlaggedIssues.push(`${label} — marked as no-show`);
                 if (j.status === "cancelled" && j.cancelReason) digestFlaggedIssues.push(`${label} — cancelled: ${j.cancelReason}`);
-                if (j.status === "completed") {
+                if (j.status === "completed" && !trashChecklistOff(j, settings)) {
                   const allCk = [...(j.preChecklist || []), ...(j.duringChecklist || []), ...(j.postChecklist || []), ...(j.checklist || [])];
                   const unchecked = allCk.filter((c: any) => !c.done);
                   if (unchecked.length > 0) digestFlaggedIssues.push(`${label} — ${unchecked.length} checklist item${unchecked.length > 1 ? "s" : ""} left unchecked`);

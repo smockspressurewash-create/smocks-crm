@@ -1454,6 +1454,16 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       </>}
 
       {tab === "settings" && <>
+      {/* Owner request 2026-12-03: no checklist on trash can stops unless
+          this is ticked (lib/trashChecklist.ts). Off by default. */}
+      <Glass className="p-4" data-trash-checklist-setting>
+        <label className="flex items-start gap-2 text-xs cursor-pointer select-none">
+          <input type="checkbox" className="mt-0.5 accent-red-500" checked={(settings as any)?.trashChecklistOn === true}
+            onChange={e => setSettings?.((prev: any) => ({ ...prev, trashChecklistOn: e.target.checked }))} />
+          <span><span className="font-semibold text-white/90">Use a checklist on trash can stops</span>
+            <span className="block text-white/55 mt-0.5">Off: trash can stops show no checklist and can be finished without one. Checklists you already saved are kept.</span></span>
+        </label>
+      </Glass>
       {/* Owner request: trash can customers are charged on their card, not
           invoiced. When on, finishing a stop (home page, Jobs page or crew
           app) charges the job's price to the customer's saved card and marks

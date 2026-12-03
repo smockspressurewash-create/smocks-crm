@@ -62,6 +62,7 @@ import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyW
 import { chargeOnFinish } from "../../lib/autoCharge";
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
 import { skipVisitPlan } from "../../lib/skipVisit";
+import { trashChecklistOff } from "../../lib/trashChecklist";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { jobPriceWithTax } from "../../lib/salesTax";
 import { twilioSend, sendOwnerGmailOnly, logOutboundSmsToInbox, emailShell } from "../../lib/messaging";
@@ -651,7 +652,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // were done, matching reports of checklist totals looking wrong/partial.
   // `checklist` should only ever be used for genuinely OLD jobs that predate
   // the pre/during/post split (no phase data at all) — never alongside it.
-  const getAllChecklistItems = (j: any): any[] =>
+  // Owner request 2026-12-03: trash can stops have no checklist unless it's
+  // turned on in Trash Cans → Settings, so they show and count nothing here.
+  const getAllChecklistItems = (j: any): any[] => trashChecklistOff(j, settings) ? [] :
     (j.preChecklist?.length || j.duringChecklist?.length || j.postChecklist?.length || !j.checklist?.length)
       ? [
           ...(j.preChecklist?.length ? j.preChecklist : DASH_PRE_DEFAULTS),
@@ -901,19 +904,24 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
       const next = pickNextStop(j, ownerDayStops);
       if (next) sendAutoOnMyWay({ finished: j, next, customer: customers.find((c: any) => c.id === next.customerId) || null, settings, toast, logOnNextJob: (id, p) => ownerUpdateJob(id, p) });
     }
-    if (j.isRecurring) {
-      const nextJob: any = { ...nextVisitBase(j), id: uid(), googleEventId: null, status: "scheduled", scheduledDate: computeNextRecurringDate(j, j.scheduledDate), loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null, signOff: null, photos: [], videos: [], commLog: [], checklist: (j.checklist || []).map((c: any) => ({ ...c, done: false })), preChecklist: (j.preChecklist || []).map((c: any) => ({ ...c, done: false })), duringChecklist: (j.duringChecklist || []).map((c: any) => ({ ...c, done: false })), postChecklist: (j.postChecklist || []).map((c: any) => ({ ...c, done: false })), paymentStatus: undefined, amountCollected: undefined };
-      setJobs((prev: any[]) => [...prev, nextJob]);
-      // BUG FIX (owner report 2026-12-02: finished quarterly stops showed "Off
-      // schedule") — the next visit was a copy of the job in this tab's memory,
-      // which can carry fields the jobs table doesn't have, and PostgREST then
-      // refuses the whole row. Drop whatever column it names and try again.
-      // (The server also books any next visit still missing: trashDayTexts.ts.)
-      const r = await tolerantJobWrite(nextJob, row => (supabase as any).from("jobs").insert(row).select("id"));
-      if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) toast?.("Stop done ✓ — but the next visit didn't save" + (r?.error?.message ? ": " + r.error.message : "") + ". It will be booked automatically within a few minutes.", "yellow");
-      else toast?.(`Stop done ✓ — next visit ${nextJob.scheduledDate}`, "green");
-    } else toast?.("Stop done ✓", "green");
+    if (j.isRecurring) await ownerBookNextVisit(j);
+    else toast?.("Stop done ✓", "green");
     setOwnerFinishing(false);
+  };
+  // Books the next visit of a repeating job that was just finished. Used by
+  // "Finish job" on My Work and by the trash stop screen's Finish button
+  // (owner request 2026-12-03), so both book it the same way.
+  const ownerBookNextVisit = async (j: any) => {
+    const nextJob: any = { ...nextVisitBase(j), id: uid(), googleEventId: null, status: "scheduled", scheduledDate: computeNextRecurringDate(j, j.scheduledDate), loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null, signOff: null, photos: [], videos: [], commLog: [], checklist: (j.checklist || []).map((c: any) => ({ ...c, done: false })), preChecklist: (j.preChecklist || []).map((c: any) => ({ ...c, done: false })), duringChecklist: (j.duringChecklist || []).map((c: any) => ({ ...c, done: false })), postChecklist: (j.postChecklist || []).map((c: any) => ({ ...c, done: false })), paymentStatus: undefined, amountCollected: undefined };
+    setJobs((prev: any[]) => [...prev, nextJob]);
+    // BUG FIX (owner report 2026-12-02: finished quarterly stops showed "Off
+    // schedule") — the next visit was a copy of the job in this tab's memory,
+    // which can carry fields the jobs table doesn't have, and PostgREST then
+    // refuses the whole row. Drop whatever column it names and try again.
+    // (The server also books any next visit still missing: trashDayTexts.ts.)
+    const r = await tolerantJobWrite(nextJob, row => (supabase as any).from("jobs").insert(row).select("id"));
+    if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) toast?.("Stop done ✓ — but the next visit didn't save" + (r?.error?.message ? ": " + r.error.message : "") + ". It will be booked automatically within a few minutes.", "yellow");
+    else toast?.(`Stop done ✓ — next visit ${nextJob.scheduledDate}`, "green");
   };
   // The day's stops in order, for the route steps on My Work.
   const ownerDayStops = [...ownerJobsToday].sort((a: any, b: any) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"));
@@ -1737,6 +1745,22 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               settings={settings as any}
               setEstimates={setEstimates}
               employeeName={ownerEmp?.firstName || (settings as any).ownerName || "Owner"}
+              // Owner request 2026-12-03: the trash stop screen's one-tap
+              // Finish does what "Finish job" on My Work does — books the
+              // next visit, texts the next stop "on my way", charges the
+              // card when that's on — and the owner can charge the cans-not-
+              // out fee. Cleaning jobs get none of this, so they're unchanged.
+              {...(j.serviceCategory === "trash_can" ? (() => {
+                const next: any = pickNextStop(j, ownerDayStops);
+                return {
+                  perms: { can_process_payments: true },
+                  isOwnerSelf: true,
+                  nextJob: next || null,
+                  nextJobCustomer: next ? customers.find((x: any) => x.id === next.customerId) || null : null,
+                  onUpdateOtherJob: (id: string, p: any) => ownerUpdateJob(id, p),
+                  onJobCompleted: (done: any) => { if (done.isRecurring) ownerBookNextVisit(done); },
+                };
+              })() : {})}
             />
           </div>
         );

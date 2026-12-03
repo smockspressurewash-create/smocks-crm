@@ -92,6 +92,7 @@ import { AIModelsSection } from "../ui/AIModelsSection";
 import { ChemicalModal } from "../ui/ChemicalModal";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
+import { trashChecklistOff } from "../../lib/trashChecklist";
 import { classifyTrigger as classifyAutomationTrigger } from "../../hooks/useAutomationEngine";
 
 // Hidden note on past replies so Alfred keeps real ids between turns.
@@ -3120,12 +3121,14 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           if (!j) return { error: "Job not found — provide jobId, or a customerName with a job on file." };
           const jc = matchedCustomer || customers.find(x => x.id === j.customerId);
           const crewNames = (j.crew || []).map((id: string) => { const e = employees.find((x: any) => x.id === id); return e ? e.firstName + " " + e.lastName : id; });
-          const allCk = [...(j.preChecklist || []), ...(j.duringChecklist || []), ...(j.postChecklist || []), ...(j.checklist || [])];
+          // Trash can stops with checklists off have none (owner request 2026-12-03).
+          const ckOff = trashChecklistOff(j, settings);
+          const allCk = ckOff ? [] : [...(j.preChecklist || []), ...(j.duringChecklist || []), ...(j.postChecklist || []), ...(j.checklist || [])];
           return {
             jobId: j.id, customer: jc ? jc.firstName + " " + jc.lastName : "Unknown", address: j.address,
             date: j.scheduledDate, time: j.scheduledTime, status: j.status, amount: j.amount,
             priority: j.priority, notes: j.notes, crew: crewNames,
-            checklist: { totalItems: allCk.length, completed: allCk.filter((i: any) => i.done).length },
+            checklist: ckOff ? "not used on trash can stops" : { totalItems: allCk.length, completed: allCk.filter((i: any) => i.done).length },
             photoCount: (j.photos || []).length,
             paymentStatus: j.paymentStatus || (j.invoiced ? (j.paidAt ? "Paid" : "Invoiced, unpaid") : "Not invoiced"),
           };
