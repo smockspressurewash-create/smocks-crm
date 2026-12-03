@@ -60,7 +60,7 @@ const DASH_POST_DEFAULTS = [
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
-import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer, nextVisitBookedOnServer } from "../../lib/jobStatusGuard";
 import { skipVisitPlan } from "../../lib/skipVisit";
 import { trashChecklistOff } from "../../lib/trashChecklist";
 import { calendarCheckSoon } from "../../lib/calendarSync";
@@ -892,6 +892,15 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     const j: any = ownerActiveJob;
     if (!j || ownerFinishing) return;
     setOwnerFinishing(true);
+    // Already finished on another device (or this screen is old)? Then only
+    // catch this screen up — no second card charge, text or next visit.
+    const live = await fetchServerJob(j.id);
+    if (finishedOnServer(live)) {
+      setJobs((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, ...live } : x));
+      toast?.("This stop was already finished ✓", "green");
+      setOwnerFinishing(false);
+      return;
+    }
     const patch: any = { status: "completed", completedAt: new Date().toISOString() };
     if (j.clockInAt) { patch.clockInAt = null; patch.loggedHours = Math.round(((Number(j.loggedHours) || 0) + (Date.now() - j.clockInAt) / 3600000) * 100) / 100; }
     await ownerUpdateJob(j.id, patch);
@@ -912,6 +921,10 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // "Finish job" on My Work and by the trash stop screen's Finish button
   // (owner request 2026-12-03), so both book it the same way.
   const ownerBookNextVisit = async (j: any) => {
+    // Never book the same next visit twice (double tap, two devices).
+    const nextDate = computeNextRecurringDate(j, j.scheduledDate);
+    const bookedHere = jobs.some((x: any) => x.id !== j.id && x.customerId === j.customerId && x.scheduledDate === nextDate && x.status !== "cancelled" && (x.serviceCategory || "") === (j.serviceCategory || "") && (x.title || "") === (j.title || ""));
+    if (bookedHere || await nextVisitBookedOnServer(j, nextDate)) { toast?.(`Stop done ✓ — next visit ${nextDate} already booked`, "green"); return; }
     const nextJob: any = { ...nextVisitBase(j), id: uid(), googleEventId: null, status: "scheduled", scheduledDate: computeNextRecurringDate(j, j.scheduledDate), loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null, signOff: null, photos: [], videos: [], commLog: [], checklist: (j.checklist || []).map((c: any) => ({ ...c, done: false })), preChecklist: (j.preChecklist || []).map((c: any) => ({ ...c, done: false })), duringChecklist: (j.duringChecklist || []).map((c: any) => ({ ...c, done: false })), postChecklist: (j.postChecklist || []).map((c: any) => ({ ...c, done: false })), paymentStatus: undefined, amountCollected: undefined };
     setJobs((prev: any[]) => [...prev, nextJob]);
     // BUG FIX (owner report 2026-12-02: finished quarterly stops showed "Off

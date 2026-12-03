@@ -36,7 +36,7 @@ import { autoChargeEligible, chargeOnFinish } from "../../lib/autoCharge";
 import { trashChecklistOff } from "../../lib/trashChecklist";
 import { skipVisitPlan } from "../../lib/skipVisit";
 import { calendarCheckSoon } from "../../lib/calendarSync";
-import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer, nextVisitBookedOnServer } from "../../lib/jobStatusGuard";
 import { jobPriceWithTax } from "../../lib/salesTax";
 import { fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
 import { computeDiscountsTotal } from "../../lib/utils";
@@ -1799,6 +1799,14 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     if (!window.confirm(`Finish ${who}'s stop?`)) return;
     setFastFinishing(true);
     try {
+      // Finished on another device already (this screen can be old)? Then
+      // don't charge, text or book the next visit a second time.
+      if (finishedOnServer(await fetchServerJob(job.id))) {
+        onUpdateJob({ status: "completed" } as Partial<Job>);
+        toast("This stop was already finished ✓", "green");
+        if (onComplete) onComplete(); else onBack();
+        return;
+      }
       const timed = finishTimePatch();
       // Sales tax: a job priced without it gets it now, same as the wizard.
       const priced = jobPriceWithTax(job, settings);
@@ -5400,6 +5408,9 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     if (before?.status === "completed") return;
     const dupe = jobs.some((x: any) => x.id !== sourceJob.id && x.customerId === sourceJob.customerId && x.scheduledDate === nextDate && x.status !== "cancelled" && (x.serviceCategory || "") === ((sourceJob as any).serviceCategory || "") && (x.title || "") === ((sourceJob as any).title || ""));
     if (dupe) return;
+    void (async () => {
+    // Another device may have booked it already (this tab's list can be old).
+    if (await nextVisitBookedOnServer(sourceJob, nextDate)) return;
     const nextJob: any = {
       // BUG FIX (audit 2026-11-17) — the next visit copied this visit's
       // cans-not-out fee; nextVisitBase drops it (and legacy bad fields).
@@ -5431,6 +5442,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
         else toast?.("Next recurring job auto-scheduled for " + nextDate, "green");
       })
       .catch((e: any) => { console.error("[Recurring] insert threw:", e?.message); toast?.("Job completed, but couldn't auto-schedule the next occurrence", "red"); });
+    })();
   };
 
   // Tick every second when any job is clocked in so card timers update live

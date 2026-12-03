@@ -22,6 +22,7 @@ import type { Job } from "../types";
 import { chargeSavedPaymentMethod, sendPaymentReceipt } from "./stripe";
 import { localDateStr, fmt } from "./utils";
 import { jobPriceWithTax } from "./salesTax";
+import { fetchServerJob } from "./jobStatusGuard";
 
 // What the customer owes for the job: price after discounts, plus sales tax
 // (added when the job was priced without it — see lib/salesTax.ts).
@@ -46,6 +47,10 @@ export const chargeOnFinish = async (opts: {
   const { job, customer, settings, saveJob, toast } = opts;
   if (!autoChargeEligible(job, customer, settings)) return "skipped";
   try { if (localStorage.getItem(claimKey(job))) return "skipped"; localStorage.setItem(claimKey(job), String(Date.now())); } catch { /* private mode */ }
+  // This device's copy can be old (a second phone, or the app just woken
+  // up): ask the server whether the job was already paid before charging.
+  const live = await fetchServerJob(job.id);
+  if (live && String(live.paymentStatus || "").toLowerCase() === "paid") return "skipped";
   const priced = jobPriceWithTax(job, settings);
   const amount = priced.total;
   const taxNote = priced.tax > 0 ? ` (includes ${fmt(priced.tax)} sales tax)` : "";

@@ -30,3 +30,33 @@ export const mergeGuarded = (job: any, patch: Record<string, any>) => {
   const keep = guardedStatus && (job?.status === "completed" || job?.status === "cancelled");
   return keep ? { ...job, ...rest } : { ...job, ...patch };
 };
+
+// The job as the server has it right now (status, paid, finish time), or
+// null when it can't be read (offline, slow). Used before a stop's
+// follow-ups run, so a second device (or a phone showing an old screen)
+// that taps Finish on a stop already finished elsewhere doesn't charge the
+// card, text the next customer or book the next visit a second time.
+export const fetchServerJob = async (jobId: string, ms = 6000): Promise<{ status?: string; paymentStatus?: string; completedAt?: string | null } | null> => {
+  try {
+    const read = (supabase as any).from("jobs").select("id,status,paymentStatus,completedAt").eq("id", jobId).limit(1);
+    const r: any = await Promise.race([read, new Promise(res => setTimeout(() => res(null), ms))]);
+    const row = Array.isArray(r?.data) ? r.data[0] : null;
+    return row || null;
+  } catch { return null; }
+};
+
+// True when the server already has this job finished.
+export const finishedOnServer = (row: { status?: string } | null) => row?.status === "completed";
+
+// True when the next visit of a repeating job is already booked on the
+// server (same customer, day and kind of job), so finishing the same stop
+// twice (double tap, two devices) never books it twice.
+export const nextVisitBookedOnServer = async (job: any, nextDate: string, ms = 6000): Promise<boolean> => {
+  if (!job?.customerId || !nextDate) return false;
+  try {
+    const read = (supabase as any).from("jobs").select("id,status,serviceCategory,title").eq("customerId", job.customerId).eq("scheduledDate", nextDate);
+    const r: any = await Promise.race([read, new Promise(res => setTimeout(() => res(null), ms))]);
+    const rows: any[] = Array.isArray(r?.data) ? r.data : [];
+    return rows.some(x => x.id !== job.id && x.status !== "cancelled" && (x.serviceCategory || "") === (job.serviceCategory || "") && (x.title || "") === (job.title || ""));
+  } catch { return false; }
+};
