@@ -36,6 +36,7 @@ import { usePersistent } from "../../hooks/usePersistent";
 import { usePersistentRaw } from "../../hooks/usePersistentRaw";
 import { supabase } from "../../lib/supabase";
 import { removeCrewEventsForJobs } from "../../lib/calendarSync";
+import { jobPriceWithTax } from "../../lib/salesTax";
 import { Glass } from "./Glass";
 import { GBtn } from "./GBtn";
 import { GInput } from "./GInput";
@@ -649,17 +650,18 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
       // customer is asked to pay instead of silently being dropped.
       // A job's amount includes any sales tax added on it (job.tax).
       const jobSplit = jobTaxSplit(job);
-      const jobDiscountTotal = computeDiscountsTotal(job.discounts, jobSplit.subtotal);
+      // Sales tax always on the invoice (lib/salesTax.ts).
+      const jobPrice = jobPriceWithTax(job, settings);
       const newInv = {
         id: uid(),
         customerId: job.customerId,
-        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobSplit.subtotal }],
-        subtotal: jobSplit.subtotal,
-        discount: jobDiscountTotal,
+        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobPrice.subtotal }],
+        subtotal: jobPrice.subtotal,
+        discount: jobPrice.discount,
         discounts: job.discounts || [],
         depositRequired: 0,
-        tax: jobSplit.tax,
-        total: Math.max(0, jobSplit.subtotal - jobDiscountTotal) + jobSplit.tax,
+        tax: jobPrice.tax,
+        total: jobPrice.total,
         status: "approved" as const,
         createdAt: today(),
         validUntil: daysFromNow(30),

@@ -1,6 +1,7 @@
 // auto-extracted from Crew Boss OS monolith
 import { jobTaxSplit, taxOf } from "../../lib/jobWrite";
 import { SalesTaxControl, defaultTaxRate, defaultTaxOn } from "../ui/SalesTaxControl";
+import { jobPriceWithTax } from "../../lib/salesTax";
 import { ServiceMultiPicker } from "../ui/ServiceMultiPicker";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
@@ -47,7 +48,7 @@ import { GTxt } from "../ui/GTxt";
 import { Modal } from "../ui/Modal";
 import { InvoicePreviewModal } from "../ui/InvoicePreviewModal";
 import { StripePaymentModal } from "../ui/StripePaymentModal";
-import { createCheckoutSession, retrieveCheckoutSession, refundPaymentIntent } from "../../lib/stripe";
+import { createCheckoutSession, retrieveCheckoutSession, refundPaymentIntent, sendPaymentReceipt } from "../../lib/stripe";
 import { refundSquarePayment } from "../../lib/square";
 import { Badge } from "../ui/Badge";
 import { Stat } from "../ui/Stat";
@@ -140,8 +141,9 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
     try {
       const newInv = {
         id: uid(), customerId: job.customerId, jobId: job.id,
-        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobTaxSplit(job).subtotal }],
-        subtotal: jobTaxSplit(job).subtotal, discount: 0, depositRequired: 0, tax: jobTaxSplit(job).tax, total: jobTaxSplit(job).total,
+        // Sales tax always on the invoice (lib/salesTax.ts): added when the job was priced without it.
+        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobPriceWithTax(job, settings).subtotal }],
+        subtotal: jobPriceWithTax(job, settings).subtotal, discount: jobPriceWithTax(job, settings).discount, discounts: job.discounts || [], depositRequired: 0, tax: jobPriceWithTax(job, settings).tax, total: jobPriceWithTax(job, settings).total,
         status: "approved" as const, createdAt: today(), validUntil: daysFromNow(30), invoiced: true, invoicedAt: today(),
         // BUG FIX — missing owner_id violated the owner_id-scoped RLS policy
         // added by the multi-tenant migration (WITH CHECK owner_id =
@@ -161,7 +163,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
       // up to date instead.
       const existingInv: any = (estimates || []).find((e: any) => e.jobId === job.id && e.invoiced && !e.paidAt && !e.deletedAt);
       if (existingInv) {
-        const pricePatch = { lineItems: newInv.lineItems, subtotal: newInv.subtotal, tax: newInv.tax, total: newInv.total };
+        const pricePatch = { lineItems: newInv.lineItems, subtotal: newInv.subtotal, discount: newInv.discount, discounts: newInv.discounts, tax: newInv.tax, total: newInv.total };
         const upd = await withTimeout<any>((supabase as any).from("estimates").update(pricePatch).eq("id", existingInv.id).select("id"), 10000, "Invoice save");
         if (upd?.error) throw new Error("Couldn't save invoice — " + upd.error.message);
         if (!Array.isArray(upd?.data) || upd.data.length === 0) throw new Error("Couldn't save invoice — the server rejected the change");
@@ -477,21 +479,47 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
   // Supabase) so the employee/field portal, which reads job.paymentStatus
   // rather than the estimates table, reflects a payment the owner marks here
   // immediately instead of showing "Unpaid" until something else syncs it.
-  const syncJobPaymentStatus = (jobId: string | undefined, paymentStatus: "Paid" | "Pending") => {
+  const syncJobPaymentStatus = (jobId: string | undefined, paymentStatus: "Paid" | "Pending", paymentType?: string) => {
     if (!jobId) return;
-    setJobs((prev: any[]) => prev.map(j => j.id === jobId ? { ...j, paymentStatus } : j));
-    (supabase as any).from("jobs").update({ paymentStatus }).eq("id", jobId).select("id")
+    const jp: any = paymentType ? { paymentStatus, paymentType } : { paymentStatus };
+    setJobs((prev: any[]) => prev.map(j => j.id === jobId ? { ...j, ...jp } : j));
+    (supabase as any).from("jobs").update(jp).eq("id", jobId).select("id")
       .then((r: any) => {
         if (r?.error) console.error("[MarkPaid] job paymentStatus sync failed:", r.error.message);
         else if (!r?.data || r.data.length === 0) console.error("[MarkPaid] job paymentStatus sync matched 0 rows");
       })
       .catch((e: any) => console.error("[MarkPaid] job paymentStatus sync threw:", e?.message));
   };
-  const markPaid = id => {
+  // OWNER REQUEST (2026-12-02): mark an invoice paid by hand (cash, check...)
+  // and send the customer a receipt saying how they paid. The method goes in
+  // the invoice's payment history and on the job.
+  const [payMethodFor, setPayMethodFor] = useState<any>(null);
+  const [payMethod, setPayMethod] = useState("Cash");
+  const [payReceipt, setPayReceipt] = useState(true);
+  const lastPaidMethod = (inv: any) => {
+    const e = Array.isArray(inv?.paymentLog) ? [...inv.paymentLog].reverse().find((x: any) => x?.type === "paid") : null;
+    return e?.method || (/card|stripe|square/i.test(String(e?.note || "")) ? "Card" : "");
+  };
+  const sendManualReceipt = async (inv: any, method?: string) => {
+    const cust: any = customers.find((c: any) => c.id === inv?.customerId);
+    if (!cust?.phone && !cust?.email) { toast("No phone or email on file for this customer", "red"); return; }
+    try {
+      const r = await sendPaymentReceipt({
+        customerPhone: cust.phone, customerEmail: cust.email, customerFirstName: cust.firstName, customerId: cust.id,
+        amountCents: Math.round((Number(inv.total) || 0) * 100), description: inv.title || inv.address || (inv.lineItems?.[0]?.description) || "",
+        invoiceId: inv.id, ownerId, method: method || lastPaidMethod(inv) || undefined, taxCents: Math.round((Number(inv.tax) || 0) * 100),
+      } as any);
+      toast(`Receipt sent to ${cust.firstName || "the customer"} by ${r?.channel === "email" ? "email" : "text"} ✓`, "green");
+    } catch (e: any) { toast("Receipt didn't send — " + (e?.message || "unknown error"), "red"); }
+  };
+  const markPaid = (id, method = "", sendReceipt = false) => {
     const paidAt = today();
     const inv = estimates.find(e => e.id === id);
-    setEstimates(estimates.map(e => e.id === id ? { ...e, paidAt, status: "approved" } : e));
-    syncJobPaymentStatus((inv as any)?.jobId, "Paid");
+    const entry = { id: uid(), at: new Date().toISOString(), type: "paid", amount: Number((inv as any)?.total) || 0, method: method || undefined, note: method ? `Marked paid by hand — ${method}` : "Marked paid by hand" };
+    const paymentLog = [...(Array.isArray((inv as any)?.paymentLog) ? (inv as any).paymentLog : []), entry];
+    setEstimates(estimates.map(e => e.id === id ? { ...e, paidAt, status: "approved", paymentLog } : e));
+    syncJobPaymentStatus((inv as any)?.jobId, "Paid", method || undefined);
+    if (sendReceipt && inv) sendManualReceipt({ ...inv, paidAt, paymentLog }, method);
     // FEATURE — "employees should receive notifications for... payments."
     // Lets crew know a job they worked got paid, without needing to check
     // the CRM.
@@ -507,13 +535,14 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
     // row returns HTTP success with zero rows updated, no error at all, so
     // without .select("id") this always toasted "Marked paid" even on a
     // write that never actually landed server-side.
-    (supabase as any).from("estimates").update({ paidAt, status: "approved" }).eq("id", id).select("id")
+    (supabase as any).from("estimates").update({ paidAt, status: "approved", paymentLog }).eq("id", id).select("id")
       .then((r: any) => {
         if (r?.error) { console.error("[MarkPaid] failed:", r.error.message); toast("Saved locally, but failed to sync — " + r.error.message, "red"); }
         else if (!Array.isArray(r?.data) || r.data.length === 0) { console.error("[MarkPaid] update matched 0 rows for", id); toast("Saved locally, but the server didn't confirm — it may revert. Try again or refresh to check.", "red"); }
         else toast("Marked paid ✓", "green");
       })
       .catch((e: any) => { console.error("[MarkPaid] threw:", e?.message); toast("Saved locally, but failed to sync — " + (e?.message || "unknown error"), "red"); });
+    return paymentLog;
   };
   const markUnpaid = id => {
     const inv = estimates.find(e => e.id === id);
@@ -832,7 +861,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                         }} title="Download PDF" className="p-1.5 rounded-lg hover:bg-white/10 text-white/60 hover:text-white"><Download size={12} /></button>
                         {!inv.paidAt && <>
                           <button onClick={() => sendReminder(inv)} title="Send reminder" className="p-1.5 rounded-lg hover:bg-yellow-900/30 text-white/60 hover:text-yellow-400"><Send size={12} /></button>
-                          <button onClick={() => markPaid(inv.id)} title="Mark paid" className="p-1.5 rounded-lg hover:bg-green-900/30 text-white/60 hover:text-green-400"><CheckCircle size={12} /></button>
+                          <button onClick={() => { setPayMethodFor(inv); setPayMethod("Cash"); setPayReceipt(true); }} title="Mark paid" className="p-1.5 rounded-lg hover:bg-green-900/30 text-white/60 hover:text-green-400"><CheckCircle size={12} /></button>
                         </>}
                         {inv.paidAt && <button onClick={() => markUnpaid(inv.id)} title="Mark unpaid" className="p-1.5 rounded-lg hover:bg-yellow-900/30 text-white/60 hover:text-yellow-400"><Undo2 size={12} /></button>}
                         <button onClick={() => deleteInvoice(inv)} title="Delete invoice" className="p-1.5 rounded-lg hover:bg-red-950/30 text-white/60 hover:text-red-400"><Trash2 size={12} /></button>
@@ -970,9 +999,24 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                     <ExternalLink size={11} className="inline mr-1" />{checkoutLoadingId === viewing?.id ? "Redirecting…" : "Pay with Stripe Checkout"}
                   </GBtn>
                 )}
-                <GBtn variant="ghost" onClick={() => { markPaid(viewing.id); setViewing({ ...viewing, paidAt: today() }); }}><CheckCircle size={12} className="inline mr-1.5" />Mark Paid</GBtn>
+                {!(Number(viewing.tax) > 0) && Number(viewing.total) > 0 && (
+                  <GBtn variant="ghost" data-add-invoice-tax onClick={async () => {
+                    // Owner request: invoices carry sales tax. Adds the business rate on the price after discount.
+                    const rate = defaultTaxRate(settings);
+                    const base = Math.max(0, (Number(viewing.subtotal) || Number(viewing.total) || 0) - (Number(viewing.discount) || 0));
+                    const tax = taxOf(base, rate);
+                    const patch = { tax, total: Math.round((base + tax) * 100) / 100 };
+                    const r = await (supabase as any).from("estimates").update(patch).eq("id", viewing.id).select("id");
+                    if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) { toast("Couldn't add tax — " + (r?.error?.message || "the server didn't confirm"), "red"); return; }
+                    setEstimates((prev: any[]) => prev.map(e => e.id === viewing.id ? { ...e, ...patch } : e));
+                    setViewing({ ...viewing, ...patch });
+                    toast(`Added ${rate}% sales tax (${fmt(tax)}) ✓`, "green");
+                  }}>+ Add {defaultTaxRate(settings)}% sales tax</GBtn>
+                )}
+                <GBtn variant="ghost" data-mark-paid onClick={() => { setPayMethodFor(viewing); setPayMethod("Cash"); setPayReceipt(true); }}><CheckCircle size={12} className="inline mr-1.5" />Mark Paid</GBtn>
               </>}
               {viewing.paidAt && <>
+                <GBtn variant="ghost" data-send-receipt onClick={() => sendManualReceipt(viewing)}><Send size={12} className="inline mr-1.5" />Send receipt</GBtn>
                 {/* SECURITY/CORRECTNESS AUDIT (round 12) — this button used to
                     ONLY flip local paidAt/refundedAt fields — it never called
                     a real refund API at all. Now opens a real full-or-partial
@@ -1104,6 +1148,30 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
         invoiceId={stripePayInvoice?.id}
         disableLink
       />
+      {payMethodFor && (
+        <div className="fixed inset-0 z-[400] bg-black/70 flex items-end sm:items-center justify-center p-4" onClick={() => setPayMethodFor(null)} data-pay-method-modal>
+          <div className="w-full max-w-sm rounded-2xl border border-white/15 bg-zinc-950 p-4 space-y-3" onClick={e => e.stopPropagation()}>
+            <div className="font-semibold text-sm">Mark paid — {fmt(Number(payMethodFor.total) || 0)}</div>
+            {Number(payMethodFor.tax) > 0 && <div className="text-[11px] text-white/50">Includes {fmt(Number(payMethodFor.tax))} sales tax</div>}
+            <div className="text-xs text-white/60">How did they pay?</div>
+            <div className="grid grid-cols-3 gap-2">
+              {["Cash", "Check", "Card", "Venmo", "Zelle", "Other"].map(m => (
+                <button key={m} onClick={() => setPayMethod(m)} data-pay-method={m}
+                  className={"py-2 rounded-xl text-xs border " + (payMethod === m ? "border-green-500 bg-green-950/40 text-green-200" : "border-white/15 bg-black/40 text-white/70")}>{m}</button>
+              ))}
+            </div>
+            <label className="flex items-center gap-2 text-xs text-white/70"><input type="checkbox" checked={payReceipt} onChange={e => setPayReceipt(e.target.checked)} className="accent-green-500" data-pay-receipt />Send the customer a receipt{({ Cash: " (\"paid in cash\")", Check: " (\"paid by check\")", Card: " (\"paid by card\")", Venmo: " (\"paid by Venmo\")", Zelle: " (\"paid by Zelle\")" } as Record<string, string>)[payMethod] || ""}</label>
+            <div className="flex gap-2">
+              <GBtn variant="ghost" className="flex-1 !justify-center" onClick={() => setPayMethodFor(null)}>Cancel</GBtn>
+              <GBtn className="flex-1 !justify-center" data-pay-confirm onClick={() => {
+                const inv = payMethodFor; setPayMethodFor(null);
+                const paymentLog = markPaid(inv.id, payMethod, payReceipt);
+                if (viewing?.id === inv.id) setViewing({ ...viewing, paidAt: today(), paymentLog });
+              }}><CheckCircle size={12} className="inline mr-1.5" />Mark paid</GBtn>
+            </div>
+          </div>
+        </div>
+      )}
 
       <InvoicePreviewModal
         open={!!previewInvoiceJob}

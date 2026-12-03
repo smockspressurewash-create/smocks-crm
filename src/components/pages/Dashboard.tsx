@@ -60,6 +60,7 @@ const DASH_POST_DEFAULTS = [
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
+import { jobPriceWithTax } from "../../lib/salesTax";
 import { twilioSend, sendOwnerGmailOnly, logOutboundSmsToInbox, emailShell } from "../../lib/messaging";
 import { showSendReport, okResult, failResult } from "../../lib/sendReport";
 
@@ -198,8 +199,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     try {
       const newInv = {
         id: uid(), customerId: job.customerId,
-        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobTaxSplit(job).subtotal }],
-        subtotal: jobTaxSplit(job).subtotal, discount: 0, depositRequired: 0, tax: jobTaxSplit(job).tax, total: jobTaxSplit(job).total,
+        // Sales tax always on the invoice (lib/salesTax.ts): added when the job was priced without it.
+        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobPriceWithTax(job, settings).subtotal }],
+        subtotal: jobPriceWithTax(job, settings).subtotal, discount: jobPriceWithTax(job, settings).discount, discounts: job.discounts || [], depositRequired: 0, tax: jobPriceWithTax(job, settings).tax, total: jobPriceWithTax(job, settings).total,
         status: "approved" as const, createdAt: today(), validUntil: daysFromNow(30), invoiced: true, invoicedAt: today(),
         // BUG FIX — missing owner_id meant this insert violated the
         // owner_id-scoped RLS policy added by the multi-tenant migration

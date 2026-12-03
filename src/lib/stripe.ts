@@ -335,6 +335,8 @@ export const sendPaymentReceipt = async (opts: {
   customerPhone?: string; customerEmail?: string; customerFirstName?: string; customerId?: string;
   amountCents: number; description?: string;
   invoiceId?: string; ownerId?: string; accessToken?: string;
+  // How a payment marked by hand was made ("Cash", "Check"...) and its sales tax, for the receipt wording.
+  method?: string; taxCents?: number;
 }): Promise<{ channel: "sms" | "email" }> =>
   stripeAction("send_payment_receipt", opts, opts.accessToken);
 

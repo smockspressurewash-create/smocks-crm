@@ -21,14 +21,14 @@
 import type { Job } from "../types";
 import { chargeSavedPaymentMethod, sendPaymentReceipt } from "./stripe";
 import { localDateStr, fmt } from "./utils";
+import { jobPriceWithTax } from "./salesTax";
 
-export const jobAmountDue = (job: any): number => {
-  const n = Number(job?.amount);
-  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
-};
+// What the customer owes for the job: price after discounts, plus sales tax
+// (added when the job was priced without it — see lib/salesTax.ts).
+export const jobAmountDue = (job: any, settings?: any): number => jobPriceWithTax(job, settings).total;
 
 export const autoChargeEligible = (job: any, customer: any, settings: any): boolean => {
-  if (!job || !customer || jobAmountDue(job) <= 0) return false;
+  if (!job || !customer || jobAmountDue(job, settings) <= 0) return false;
   if (String(job.paymentStatus || "").toLowerCase() === "paid") return false;
   if (!customer.stripeCustomerId || !customer.savedPaymentMethodId || !settings?.stripePublishableKey) return false;
   const trashRule = job.serviceCategory === "trash_can" && settings?.trashAutoCharge === true;
@@ -46,7 +46,9 @@ export const chargeOnFinish = async (opts: {
   const { job, customer, settings, saveJob, toast } = opts;
   if (!autoChargeEligible(job, customer, settings)) return "skipped";
   try { if (localStorage.getItem(claimKey(job))) return "skipped"; localStorage.setItem(claimKey(job), String(Date.now())); } catch { /* private mode */ }
-  const amount = jobAmountDue(job);
+  const priced = jobPriceWithTax(job, settings);
+  const amount = priced.total;
+  const taxNote = priced.tax > 0 ? ` (includes ${fmt(priced.tax)} sales tax)` : "";
   const day = localDateStr();
   const who = customer.firstName || "the customer";
   try {
@@ -58,12 +60,13 @@ export const chargeOnFinish = async (opts: {
     const status = String(intent?.status || "");
     if (status !== "succeeded" && status !== "processing") throw new Error(status === "requires_action" ? "the card needs the customer to approve it" : `card status: ${status || "unknown"}`);
     await saveJob(job.id, {
+      ...(priced.jobPatch || {}),
       paymentStatus: "Paid", paymentType: "Card", amountCollected: amount, pipelineStage: "paid",
-      commLog: [...(job.commLog || []), { id: `charge-${Date.now()}`, type: "note" as const, date: day, note: `💳 Charged ${fmt(amount)} to card on file automatically${intent?.id ? ` (${intent.id})` : ""}` }],
+      commLog: [...(job.commLog || []), { id: `charge-${Date.now()}`, type: "note" as const, date: day, note: `💳 Charged ${fmt(amount)}${taxNote} to card on file automatically${intent?.id ? ` (${intent.id})` : ""}` }],
     } as any);
     sendPaymentReceipt({
       customerPhone: customer.phone, customerEmail: customer.email, customerFirstName: customer.firstName, customerId: customer.id,
-      amountCents: Math.round(amount * 100), description: `Job at ${job.address || ""}`, ownerId: job.owner_id,
+      amountCents: Math.round(amount * 100), description: `Job at ${job.address || ""}`, ownerId: job.owner_id, method: "Card", taxCents: Math.round(priced.tax * 100),
     }).catch(() => {});
     toast?.(`💳 Charged ${who} ${fmt(amount)} on their card ✓`, "green");
     return "charged";
@@ -71,6 +74,7 @@ export const chargeOnFinish = async (opts: {
     try { localStorage.removeItem(claimKey(job)); } catch { /* private mode */ }
     const reason = e?.message || "unknown error";
     await Promise.resolve(saveJob(job.id, {
+      ...(priced.jobPatch || {}),
       paymentStatus: "Pending",
       tags: Array.from(new Set([...(job.tags || []), "Card failed"])),
       commLog: [...(job.commLog || []), { id: `charge-fail-${Date.now()}`, type: "note" as const, date: day, note: `⚠️ Automatic card charge of ${fmt(amount)} failed: ${reason}` }],

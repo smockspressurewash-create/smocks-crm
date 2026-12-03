@@ -33,6 +33,7 @@ import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethod
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
 import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
 import { autoChargeEligible } from "../../lib/autoCharge";
+import { jobPriceWithTax } from "../../lib/salesTax";
 import { fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
 import { computeDiscountsTotal } from "../../lib/utils";
 import { useOnlineStatus } from "../../hooks/useOnlineStatus";
@@ -1508,12 +1509,12 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     try {
       // BUG FIX (integration audit 2026-11-13) — discounts carried onto the
       // invoice (was discount: 0), same shape as JobDetailModal's invoice.
-      const portalSplit = jobTaxSplit(job);
-      const portalDiscount = computeDiscountsTotal(job.discounts, portalSplit.subtotal);
+      // Sales tax always on the invoice (lib/salesTax.ts).
+      const portalPrice = jobPriceWithTax(job, settings);
       const newInv = {
         id: uid(), customerId: job.customerId,
-        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: portalSplit.subtotal }],
-        subtotal: portalSplit.subtotal, discount: portalDiscount, discounts: job.discounts || [], depositRequired: 0, tax: portalSplit.tax, total: Math.max(0, portalSplit.subtotal - portalDiscount) + portalSplit.tax,
+        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: portalPrice.subtotal }],
+        subtotal: portalPrice.subtotal, discount: portalPrice.discount, discounts: job.discounts || [], depositRequired: 0, tax: portalPrice.tax, total: portalPrice.total,
         status: "approved" as const, createdAt: localDateStr(), validUntil: daysFromNow(30), invoiced: true, invoicedAt: localDateStr(),
         // The employee has no separate "ownerId" concept of their own here —
         // this invoice belongs to whichever owner the source job belongs to,
@@ -1876,11 +1877,15 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
                   // Also: trash can stops when the owner turned on "Charge trash
                   // can customers' card when a stop is finished" (lib/autoCharge.ts).
                   const autoEligible = !!(String((job as any).paymentStatus || "").toLowerCase() !== "paid" && effPerms.can_process_payments && autoChargeEligible(job, customer, settings));
+                  // Sales tax: a job priced without it gets it now, so every
+                  // screen after this (and the charge) shows the right total.
+                  const priced = jobPriceWithTax(job, settings);
+                  if (priced.jobPatch) onUpdateJob(priced.jobPatch as any);
                   if (!autoEligible) { setCompleteStep("payment"); return; }
                   setChargingCardNow(true);
                   try {
-                    await chargeSavedPaymentMethod(customer.stripeCustomerId!, customer.savedPaymentMethodId!, Math.round(jobChargedOf(job) * 100), "usd", `Recurring job — ${job.address || ""}`, undefined, (job as any).owner_id);
-                    toast(`Auto-charged ${fmt(jobChargedOf(job))} to card on file ✓`, "green");
+                    await chargeSavedPaymentMethod(customer.stripeCustomerId!, customer.savedPaymentMethodId!, Math.round(priced.total * 100), "usd", `${(job as any).serviceCategory === "trash_can" ? "Trash can cleaning" : "Recurring job"} — ${job.address || ""}`, undefined, (job as any).owner_id);
+                    toast(`Auto-charged ${fmt(priced.total)}${priced.tax > 0 ? ` (incl. ${fmt(priced.tax)} tax)` : ""} to card on file ✓`, "green");
                     // No receipt here: every way out of the tip step below
                     // ("No tip — finish up" or a tip) already sends one, so
                     // sending here too texted the customer twice.

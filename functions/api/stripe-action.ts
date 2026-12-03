@@ -599,9 +599,15 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       const amount = (Number(body.amountCents) / 100 || 0).toFixed(2);
       const description = body.description || "";
       const custName = body.customerFirstName || "there";
+      // Owner request: a receipt for a payment marked by hand says how they
+      // paid ("in cash") and shows the sales tax. Only known words are used.
+      const METHODS: Record<string, string> = { cash: "in cash", check: "by check", card: "by card", venmo: "by Venmo", zelle: "by Zelle", other: "" };
+      const paidHow = METHODS[String(body.method || "").toLowerCase()] || "";
+      const taxDollars = Math.max(0, Math.min(Number(body.taxCents) || 0, Number(body.amountCents) || 0)) / 100;
+      const taxPart = taxDollars > 0 ? ` (includes $${taxDollars.toFixed(2)} sales tax)` : "";
 
       if (body.customerPhone && ownerSecrets?.twilioAccountSid && ownerSecrets?.twilioAuthToken && ownerSecrets?.twilioFromNumber) {
-        const smsBody = `Hi ${custName}, this confirms your payment of $${amount} to ${companyName}${description ? " for " + description : ""}. Thank you!`;
+        const smsBody = `Hi ${custName}, this confirms your payment of $${amount}${taxPart}${paidHow ? " " + paidHow : ""} to ${companyName}${description ? " for " + description : ""}. Thank you!`;
         const auth = `Basic ${btoa(`${ownerSecrets.twilioAccountSid}:${ownerSecrets.twilioAuthToken}`)}`;
         const params = new URLSearchParams({ To: body.customerPhone, From: ownerSecrets.twilioFromNumber, Body: smsBody });
         const smsRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${await twilioAccountSid(ownerSecrets.twilioAccountSid, ownerSecrets.twilioAuthToken)}/Messages.json`, {
@@ -630,7 +636,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
           } catch { /* fall through with the possibly-stale token; Gmail send below will just fail clearly */ }
         }
         const subject = `Payment Receipt — ${companyName}`;
-        const html = `<p>Hi ${custName},</p><p>This confirms your payment of <strong>$${amount}</strong> to ${companyName}${description ? " for " + description : ""}.</p><p>Thank you for your business!</p>`;
+        const html = `<p>Hi ${custName},</p><p>This confirms your payment of <strong>$${amount}</strong>${taxPart}${paidHow ? " " + paidHow : ""} to ${companyName}${description ? " for " + description : ""}.</p><p>Thank you for your business!</p>`;
         const mime = [`To: ${body.customerEmail}`, `Subject: ${subject}`, `MIME-Version: 1.0`, `Content-Type: text/html; charset=utf-8`, ``, html].join("\r\n");
         const raw = btoa(unescape(encodeURIComponent(mime))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
         const gmailRes = await fetch("https://www.googleapis.com/gmail/v1/users/me/messages/send", {
