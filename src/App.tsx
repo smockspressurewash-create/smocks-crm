@@ -6148,7 +6148,11 @@ export function App() {
             of scrollable content (the tail of Upcoming/Recent Activity, on
             Dashboard) sat partly behind the nav bar on exactly those
             devices. Matches the nav bar's own safe-area padding. */}
-        <main ref={mainScrollRef} className={"flex-1 min-h-0 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pb-0 " + (page === "alfred" || page === "inbox" ? "flex flex-col overflow-hidden" : "overflow-y-auto")}>
+        {/* Phone: room at the end of every page for the bottom tab bar AND
+            the round + button / setup pill above it (mobile audit
+            2026-12-03: the last job's Start / Delete buttons on the Jobs
+            page sat under them and couldn't be scrolled clear). */}
+        <main ref={mainScrollRef} className={"flex-1 min-h-0 md:pb-0 " + (page === "alfred" || page === "inbox" ? "pb-[calc(4rem+env(safe-area-inset-bottom))] flex flex-col overflow-hidden" : "pb-[calc(9rem+env(safe-area-inset-bottom))] overflow-y-auto")}>
           <div className={page === "alfred" || page === "inbox" ? "flex-1 flex flex-col min-h-0 p-2 md:p-3" : "px-3 py-4 md:p-6 max-w-[1600px] mx-auto"}>
             <PageFade key={page} className={page === "alfred" || page === "inbox" ? "flex-1 min-h-0 flex flex-col" : ""}>
               <SafePage>

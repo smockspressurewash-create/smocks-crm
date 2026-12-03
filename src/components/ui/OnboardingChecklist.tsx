@@ -113,8 +113,12 @@ export function OnboardingChecklist({
         </div>
       )}
 
-      {/* Persistent widget — collapsed pill or expanded checklist */}
-      <div className="fixed bottom-5 right-5 z-[90]">
+      {/* Persistent widget — collapsed pill or expanded checklist.
+          BUG FIX (mobile audit 2026-12-03) — on a phone it sat on top of the
+          bottom tab bar (covering Quotes / Feedback) and on the last button
+          of a page, e.g. the Jobs page's Delete Job. On phones it now sits
+          above the tab bar on the left, clear of the round + button. */}
+      <div className="fixed bottom-20 left-4 md:left-auto md:bottom-5 md:right-5 z-[90]" style={{ marginBottom: "env(safe-area-inset-bottom, 0px)" }}>
         {expanded ? (
           <Glass className="w-72 p-4 !bg-black/95 space-y-3 shadow-2xl">
             <div className="flex items-center justify-between">
