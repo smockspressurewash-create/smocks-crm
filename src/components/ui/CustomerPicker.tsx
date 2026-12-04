@@ -3,9 +3,9 @@
 // once (slow with a few thousand, and no way to search).
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
+import { searchCustomers, customerDisplayName } from "../../lib/customerSearch";
 
-const label = (c: any) => `${c?.firstName || ""} ${c?.lastName || ""}`.trim() || c?.company || c?.phone || c?.email || "(no name)";
-const norm = (s: any) => String(s || "").toLowerCase();
+const label = (c: any) => customerDisplayName(c) || "(no name)";
 
 export function CustomerPicker({ customers = [], value, onChange, placeholder = "Search customers…", clearable = false, className = "" }: { customers?: any[]; value: string; onChange: (id: string) => void; placeholder?: string; clearable?: boolean; className?: string }) {
   const selected = useMemo(() => customers.find((c: any) => c.id === value) || null, [customers, value]);
@@ -14,15 +14,10 @@ export function CustomerPicker({ customers = [], value, onChange, placeholder = 
   const [hi, setHi] = useState(0);
   const boxRef = useRef<HTMLDivElement>(null);
 
-  const matches = useMemo(() => {
-    const words = norm(q).split(/\s+/).filter(Boolean);
-    const digits = q.replace(/\D/g, "");
-    const list = !words.length ? customers : customers.filter((c: any) => {
-      const hay = norm([label(c), c.email, c.address, c.company].join(" "));
-      return words.every(w => hay.includes(w)) || (digits.length >= 3 && String(c.phone || "").replace(/\D/g, "").includes(digits));
-    });
-    return list.slice(0, 50);
-  }, [customers, q]);
+  // Shared matcher (lib/customerSearch.ts): punctuation/extra spaces in
+  // names, couples like "Beverly/Wayne", accents and phone formats all
+  // match, and the closest name match is listed first.
+  const matches = useMemo(() => searchCustomers(customers, q, 50), [customers, q]);
 
   useEffect(() => { setHi(0); }, [q]);
   useEffect(() => {

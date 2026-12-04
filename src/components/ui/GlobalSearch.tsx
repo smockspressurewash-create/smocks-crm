@@ -42,8 +42,9 @@ import { Stat } from "./Stat";
 import { PBar } from "./PBar";
 import { PageFade } from "./PageFade";
 import { TimeframeSelector } from "./TimeframeSelector";
+import { searchCustomers, customerDisplayName, customerMatchesSearch, textMatchesSearch, requestOpenCustomer } from "../../lib/customerSearch";
 
-export function GlobalSearch({ customers = [], jobs = [], estimates = [], onNav }) {
+export function GlobalSearch({ customers = [], jobs = [], estimates = [], onNav }: { customers?: any[]; jobs?: any[]; estimates?: any[]; onNav: (page: any) => void }) {
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(false);
   const inputRef = useRef(null);
@@ -68,18 +69,26 @@ export function GlobalSearch({ customers = [], jobs = [], estimates = [], onNav 
     return () => window.removeEventListener("resize", place);
   }, [open, place]);
 
-  const results = q.length < 2 ? [] : (() => {
-    const qL = q.toLowerCase();
-    const res = [];
-    customers.filter(c => (c.firstName + " " + c.lastName + " " + c.phone + " " + c.email + " " + c.address).toLowerCase().includes(qL)).slice(0, 5).forEach(c =>
-      res.push({ type: "customer", icon: "👤", title: c.firstName + " " + c.lastName, sub: c.phone || c.email || "", page: "customers", id: c.id })
+  // BUG FIX (crew report: "I can see him but he doesn't come up when I
+  // search") — customers were matched by looking for the whole typed text in
+  // "first last phone email address" (extra spaces, word order, couples,
+  // company-only names and phone formats all missed), only the first 5 hits
+  // in list order were shown (so a common first name buried the one you
+  // wanted), and picking one just opened the Customers page without him.
+  // Shared matcher + ranking from lib/customerSearch.ts, 8 results, and a
+  // customer result opens that customer.
+  const results: any[] = q.trim().length < 2 ? [] : (() => {
+    const res: any[] = [];
+    const byId = new Map<string, any>(customers.map((c: any) => [c.id, c]));
+    searchCustomers(customers, q, 8).forEach((c: any) =>
+      res.push({ type: "customer", icon: "👤", title: customerDisplayName(c) || "(no name)", sub: [c.phone, c.email || c.address].filter(Boolean).join(" · "), page: "customers", id: c.id })
     );
-    jobs.filter(j => (j.address + " " + j.status).toLowerCase().includes(qL)).slice(0, 4).forEach(j =>
-      res.push({ type: "job", icon: "🔨", title: j.address?.split(",")[0] || "Job", sub: j.scheduledDate + " · " + fmt(j.amount), page: "jobs" })
+    jobs.filter((j: any) => { const c = byId.get(j.customerId); return textMatchesSearch((j.address || "") + " " + (j.status || ""), q) || (!!c && customerMatchesSearch(c, q)); }).slice(0, 4).forEach((j: any) =>
+      res.push({ type: "job", icon: "🔨", title: j.address?.split(",")[0] || customerDisplayName(byId.get(j.customerId)) || "Job", sub: j.scheduledDate + " · " + fmt(j.amount), page: "jobs" })
     );
-    estimates.filter(e => (e.lineItems?.map(l => l.description).join(" ") || "").toLowerCase().includes(qL)).slice(0, 3).forEach(e => {
-      const c = customers.find(x => x.id === e.customerId);
-      res.push({ type: "estimate", icon: "📋", title: (c ? c.firstName + " " + c.lastName : "Estimate") + " — " + fmt(e.total), sub: e.status + " · " + e.createdAt, page: "estimates" });
+    estimates.filter((e: any) => textMatchesSearch(e.lineItems?.map((l: any) => l.description).join(" ") || "", q)).slice(0, 3).forEach((e: any) => {
+      const c = byId.get(e.customerId);
+      res.push({ type: "estimate", icon: "📋", title: (c ? customerDisplayName(c) : "Estimate") + " — " + fmt(e.total), sub: e.status + " · " + e.createdAt, page: "estimates" });
     });
     return res;
   })();
@@ -108,11 +117,11 @@ export function GlobalSearch({ customers = [], jobs = [], estimates = [], onNav 
               {q && <button onClick={() => setQ("")} className="text-white/40 hover:text-white"><X size={12} /></button>}
             </div>
           </div>
-          {q.length >= 2 && (results.length === 0
+          {q.trim().length >= 2 && (results.length === 0
             ? <div className="p-6 text-center text-sm text-white/40">No results for "{q}"</div>
             : <div className="max-h-80 overflow-y-auto">
               {results.map((r, i) => (
-                <button key={i} onClick={() => { onNav(r.page); setOpen(false); setQ(""); }} className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-white/5 text-left transition border-b border-red-900/10 last:border-0">
+                <button key={i} onClick={() => { if (r.type === "customer" && r.id) requestOpenCustomer(r.id); onNav(r.page); setOpen(false); setQ(""); }} className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-white/5 text-left transition border-b border-red-900/10 last:border-0">
                   <span className="text-lg flex-shrink-0">{r.icon}</span>
                   <div className="flex-1 min-w-0">
                     <div className="text-sm font-medium truncate">{r.title}</div>
@@ -123,7 +132,7 @@ export function GlobalSearch({ customers = [], jobs = [], estimates = [], onNav 
               ))}
             </div>
           )}
-          {q.length < 2 && <div className="p-4 text-xs text-white/40 space-y-1.5">
+          {q.trim().length < 2 && <div className="p-4 text-xs text-white/40 space-y-1.5">
             <div>Type to search across all CRM data</div>
             <div className="flex gap-2 flex-wrap">
               {["Customers", "Jobs", "Estimates", "Invoices"].map(s => <button key={s} onClick={() => { onNav(s.toLowerCase()); setOpen(false); }} className="px-2 py-1 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 transition">{s}</button>)}

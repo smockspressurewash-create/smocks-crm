@@ -2,6 +2,7 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown } from "lucide-react";
+import { textMatchesSearch } from "../../lib/customerSearch";
 
 // ISSUE (round 3) — replaced the native <select> with a custom listbox so
 // the visible option list can be capped at 8 rows with a scrollbar, per
@@ -69,8 +70,10 @@ export const GSel = ({ className = "", children, value, onChange, disabled, ...r
   const searchable = allOptions.length > GSEL_SEARCH_MIN_OPTIONS;
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   // The blank "— Select —" row is hidden while searching; it isn't a match.
+  // Same word matching as every customer search (lib/customerSearch.ts), so
+  // "Beverly/Wayne", "O’Brien" or a double space in a name still match.
   const options = words.length
-    ? allOptions.filter(o => o.value !== "" && words.every(w => gSelNodeToText(o.label).toLowerCase().includes(w)))
+    ? allOptions.filter(o => o.value !== "" && textMatchesSearch(gSelNodeToText(o.label), query))
     : allOptions;
   const searchExtra = searchable ? GSEL_SEARCH_HEIGHT : 0;
   const selected = allOptions.find(o => o.value === String(value ?? ""));

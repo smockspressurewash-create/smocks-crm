@@ -91,6 +91,7 @@ import { SalesTaxControl, defaultTaxRate, defaultTaxOn, TaxSplitNote } from "../
 import { jobTaxSplit, tolerantJobWrite, taxOf } from "../../lib/jobWrite";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
+import { customerMatchesSearch, textMatchesSearch } from "../../lib/customerSearch";
 
 export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = (() => {}) as any, employees = [], estimates = [], setEstimates = () => {}, settings = {} as AppSettings, setSettings, toast, posts = [], setPosts = () => {}, setTimeline = () => {}, initialDetailId = null, onInitialDetailIdConsumed = () => {}, onPortal = (_id: string) => {}, ownerId = "", autoOpenNew = false, onAutoOpenNewConsumed, autoOpenNewWorkOrder = false, onAutoOpenNewWorkOrderConsumed, highlightId = null, pushUndo = (_desc: string, _fn: () => void, _redoFn?: () => void) => {}, markRecentlyDeleted = (_table: "jobs" | "customers" | "estimates", _ids: string[]) => {}, unmarkRecentlyDeleted = (_table: "jobs" | "customers" | "estimates", _ids: string[]) => {}, services = [] as any[] }: { jobs?: any[]; setJobs?: any; customers?: any[]; setCustomers?: any; employees?: any[]; estimates?: any[]; setEstimates?: any; settings?: AppSettings; setSettings?: any; toast?: any; posts?: any[]; setPosts?: any; setTimeline?: any; initialDetailId?: string | null; onInitialDetailIdConsumed?: () => void; onPortal?: (id: string) => void; ownerId?: string; autoOpenNew?: boolean; onAutoOpenNewConsumed?: () => void; autoOpenNewWorkOrder?: boolean; onAutoOpenNewWorkOrderConsumed?: () => void; highlightId?: string | null; pushUndo?: (desc: string, fn: () => void, redoFn?: () => void) => void; markRecentlyDeleted?: (table: "jobs" | "customers" | "estimates", ids: string[]) => void; unmarkRecentlyDeleted?: (table: "jobs" | "customers" | "estimates", ids: string[]) => void; services?: any[] }) {
   const [tab, setTab] = useState("scheduled");
@@ -310,7 +311,9 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
       if (!search.trim()) return true;
       const c = customers.find(x => x.id === j.customerId);
       const q = search.toLowerCase();
-      return (c?.firstName + " " + c?.lastName).toLowerCase().includes(q) || (j.address || "").toLowerCase().includes(q) || (j.tags || []).some(t => t.toLowerCase().includes(q));
+      // Customer part uses the shared matcher (name in any order, couples,
+      // company, phone by digits) — see lib/customerSearch.ts.
+      return (!!c && customerMatchesSearch(c, search)) || textMatchesSearch(j.address, search) || (j.tags || []).some(t => String(t).toLowerCase().includes(q.trim()));
     })
     .sort((a, b) => {
       if (sortBy === "amount_desc") return b.amount - a.amount;

@@ -88,6 +88,7 @@ import { AIModelsSection } from "../ui/AIModelsSection";
 import { ChemicalModal } from "../ui/ChemicalModal";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
+import { customerMatchesSearch, customerSearchScore, OPEN_CUSTOMER_EVENT, takePendingOpenCustomer } from "../../lib/customerSearch";
 
 // Customers drawn at a time; "Show more" adds the next batch.
 const CUSTOMER_LIST_PAGE = 50;
@@ -141,6 +142,16 @@ export function CustomersPage({ customers = [], setCustomers, estimates = [], jo
     onAutoOpenNewConsumed?.();
   }, [autoOpenNew]); // eslint-disable-line react-hooks/exhaustive-deps
   const [detail, setDetail] = useState(null);
+  // A customer picked in the top-bar search opens straight into his file.
+  useEffect(() => {
+    const openPending = () => {
+      const c = takePendingOpenCustomer((id: string) => customers.find((x: any) => x.id === id));
+      if (c) setDetail(c);
+    };
+    openPending();
+    window.addEventListener(OPEN_CUSTOMER_EVENT, openPending);
+    return () => window.removeEventListener(OPEN_CUSTOMER_EVENT, openPending);
+  }, [customers]);
   const [pageTab, setPageTab] = useState("list"); // list | analytics | duplicates | map
   const [dupPairs, setDupPairs] = useState(null); // null = not scanned, [] = no dupes
   const [mergeModal, setMergeModal] = useState(null); // { a, b }
@@ -357,12 +368,20 @@ export function CustomersPage({ customers = [], setCustomers, estimates = [], jo
     }
     return m;
   })();
+  // BUG FIX (crew report: "I can see him but he won't come up when I
+  // search") — this looked for the whole typed text inside
+  // "first last email phone", so an extra space in the name, words in another
+  // order, a couple ("Beverly/Wayne"), a company-only record or a phone typed
+  // without dashes never matched. Shared rule in lib/customerSearch.ts; while
+  // searching, the best name match is listed first.
+  const searching = !!search.trim();
   const filtered = customers
-    .filter(c => (c.firstName + " " + c.lastName + " " + c.email + " " + c.phone).toLowerCase().includes(search.toLowerCase()))
+    .filter(c => customerMatchesSearch(c, search))
     .filter(c => !tagFilter || (c.tags || []).includes(tagFilter))
     .filter(c => !folderFilter || (folderFilter === "__unfiled__" ? !c.folder : c.folder === folderFilter))
     .slice()
     .sort((a: any, b: any) => {
+      if (searching) { const d = customerSearchScore(a, search) - customerSearchScore(b, search); if (d) return d; }
       if (sortBy === "name") return `${a.firstName} ${a.lastName}`.localeCompare(`${b.firstName} ${b.lastName}`);
       if (sortBy === "dateAdded") return (b.createdAt || "").localeCompare(a.createdAt || "");
       if (sortBy === "totalSpent") return (Number(b.totalSpent) || 0) - (Number(a.totalSpent) || 0);

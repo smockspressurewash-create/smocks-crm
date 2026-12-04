@@ -80,6 +80,53 @@ import { AIModelsSection } from "../ui/AIModelsSection";
 import { ChemicalModal } from "../ui/ChemicalModal";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
+import { customerMatchesSearch, textMatchesSearch, searchCustomers, customerDisplayName } from "../../lib/customerSearch";
+
+// ─── Inbox loading (crew report: "the inbox is slow and it's not updating
+// the texts correctly") ──────────────────────────────────────────────────
+// ROOT CAUSES fixed here:
+//  1. Every load did `select("*")` on inbox_threads with no paging and no
+//     order. Supabase returns at most 1,000 rows per request, so once bulk
+//     texts gave more than 1,000 people a conversation, the rest never
+//     loaded, and WHICH ones were missing changed from load to load (no
+//     order) — new texts "didn't show" or showed and vanished.
+//  2. That same full download (every conversation with every message) ran
+//     on every realtime event for ANY conversation and every 20 s, and each
+//     time rebuilt the whole list and re-saved it to this device's storage.
+//  3. The fallback poll stopped after 5 minutes without touching the
+//     screen, so an Inbox left open on a phone stopped updating.
+// Now: a light list of (id, updated_at, …) is read in pages, and only
+// conversations whose row changed are downloaded again, newest first. A
+// quick check for rows changed since the last one runs every 8 s while the
+// Inbox is on screen (every ~30 s when idle), with a full re-check every
+// 2 minutes and whenever a realtime event arrives. The downloaded rows are
+// kept for the whole session, so coming back to the Inbox is instant.
+const INBOX_INDEX_COLS = "id,updated_at,last_message_at,unread,contact_name,customer_id";
+const INBOX_PAGE = 500;          // under the server's 1,000-row cap
+const INBOX_FETCH_CHUNK = 40;    // conversations per full-row request
+const INBOX_QUICK_MS = 8000;
+const INBOX_FULL_MS = 2 * 60000;
+const inboxRowVersion = (r: any) => [r?.updated_at || r?.updatedAt || "", r?.last_message_at ?? r?.lastMessageAt ?? "", r?.unread ? 1 : 0, r?.contact_name ?? r?.contactName ?? "", r?.customer_id ?? r?.customerId ?? ""].join("|");
+const inboxMsgTs = (m: any): number => {
+  const t = m?.ts;
+  if (typeof t === "number") return t;
+  const n = Number(t);
+  if (Number.isFinite(n) && n > 0) return n;
+  const d = Date.parse(t);
+  return Number.isFinite(d) ? d : 0;
+};
+/** The newest message in a conversation (messages can be stored out of order). */
+const inboxLastMsg = (t: any): any => {
+  const msgs = Array.isArray(t?.messages) ? t.messages : [];
+  let best: any = null;
+  for (const m of msgs) if (!best || inboxMsgTs(m) >= inboxMsgTs(best)) best = m;
+  return best;
+};
+const inboxRowCache = new Map<string, any>(); // server row id -> normalized row (has _v)
+let inboxCacheSeeded = false;
+let inboxCacheOwner = "";
+let inboxMaxUpdatedAt = "";
+let inboxLastFullAt = 0;
 
 export function InboxPage({ threads = [], setThreads, customers = [], setCustomers, setJobs, settings = {} as AppSettings, toast, ownerId = "", onNav, onViewCustomerInCrm, jobs = [], estimates = [], employees = [] }: { jobs?: any[]; estimates?: any[]; employees?: any[]; threads?: any[]; setThreads?: any; customers?: any[]; setCustomers?: any; setJobs?: any; settings?: AppSettings; toast?: any; ownerId?: string; onNav?: (page: string) => void; onViewCustomerInCrm?: (customerId: string) => void }) {
   const [active, setActive] = useState(threads[0]?.id || null);
@@ -129,7 +176,8 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
   // EGRESS FIX — skip the inbox_threads poll below while the tab is hidden
   // or the owner has been idle 5+ minutes; realtime (subscribed below)
   // already delivers new messages instantly, this is just the fallback.
-  const shouldPollInbox = usePollGate();
+  // Coming back to the tab checks for new texts right away.
+  const shouldPollInbox = usePollGate(() => loadRef.current("quick"));
   const appendedSidsRef = useRef<Set<string>>(new Set());
 
   const activeThread = threads.find(t => t.id === active || (t as any).aliasIds?.includes(active)) || gmailThreads.find(t => t.id === active);
@@ -214,6 +262,13 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
   // realtime so a text sent from a tech's phone shows up here without a
   // manual refresh. Only the "sms" channel is server-synced; manually
   // composed email threads stay local-only, same as before.
+  // Alfred Cockpit status texts ("Alfred Cockpit #9ee7 · Ready to try…")
+  // are app-building notes to the owner and developer, not customer
+  // conversations. Older copies are hidden (cockpitBridge.ts no longer adds them).
+  const isCockpitNote = (m: any) => m?.dir === "out" && /^Alfred Cockpit #[0-9a-f]{4}/.test(String(m?.body || ""));
+  // Messages are put in time order here: writers append in arrival order,
+  // and a text logged late (poll vs webhook vs Alfred) used to show above
+  // older ones and become the conversation's "last message" preview.
   const normalizeInboxThread = (r: any) => ({
     id: r.id,
     channel: "sms" as const,
@@ -222,7 +277,12 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
     contactEmail: r.contact_email || r.contactEmail || "",
     customerId: r.customer_id || r.customerId || null,
     unread: !!r.unread,
-    messages: dedupeMessages(Array.isArray(r.messages) ? r.messages : []),
+    _v: inboxRowVersion(r),
+    messages: dedupeMessages(Array.isArray(r.messages) ? r.messages : [])
+      .filter((m: any) => !isCockpitNote(m))
+      .map((m: any, i: number) => [m, i] as const)
+      .sort((a, b) => (inboxMsgTs(a[0]) - inboxMsgTs(b[0])) || (a[1] - b[1]))
+      .map(([m]) => m),
   });
   // BUG FIX (owner report: "duplicate phone numbers... when I click on it,
   // it just disappears") — one conversation per phone number on screen.
@@ -295,21 +355,43 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
   // it stayed open. A short cooldown instead of a permanent one-shot lets
   // it keep periodically catching new duplicates without hammering the
   // database on every single poll tick.
+  // Seed this session's row cache from the copy saved on this device, so
+  // the first check only downloads conversations that changed since.
+  if (inboxCacheOwner !== ownerId) {
+    // Another account signed in on this tab — never show its conversations.
+    inboxRowCache.clear(); inboxMaxUpdatedAt = ""; inboxLastFullAt = 0; inboxCacheSeeded = false;
+    inboxCacheOwner = ownerId;
+  }
+  if (!inboxCacheSeeded) {
+    inboxCacheSeeded = true;
+    for (const t of threads as any[]) {
+      if (t?.channel !== "sms" || !t._v || ((t.aliasIds || []).length > 1) || inboxRowCache.has(t.id)) continue;
+      const { aliasIds: _a, ...row } = t;
+      inboxRowCache.set(t.id, { ...row, messages: (row.messages || []).filter((m: any) => m?.status !== "sending") });
+    }
+  }
+  const loadRef = useRef<(mode: "quick" | "full", forceIds?: string[]) => void>(() => {});
   useEffect(() => {
     let cancelled = false;
-    const loadInboxThreads = async () => {
-      try {
-        const { data, error } = await (supabase as any).from("inbox_threads").select("*").eq("channel", "sms");
-        if (error) { console.warn("[Inbox] inbox_threads fetch failed — run the inbox_threads SQL:", error.message); return; }
-        if (cancelled || !Array.isArray(data)) return;
-        // Alfred Cockpit status texts ("Alfred Cockpit #9ee7 · Ready to
-        // try…") are app-building notes to the owner and developer, not
-        // customer conversations. They used to be copied into the Inbox;
-        // older copies are hidden here (cockpitBridge.ts no longer adds them).
-        const isCockpitNote = (m: any) => m?.dir === "out" && /^Alfred Cockpit #[0-9a-f]{4}/.test(String(m?.body || ""));
-        const fromServer = data.map(normalizeInboxThread)
-          .map((t: any) => Array.isArray(t.messages) && t.messages.some(isCockpitNote) ? { ...t, messages: t.messages.filter((m: any) => !isCockpitNote(m)) } : t)
-          .filter((t: any) => !Array.isArray(t.messages) || t.messages.length > 0);
+    let running = false;
+    let queued: { mode: "quick" | "full"; force: Set<string> } | null = null;
+    let publishedOnce = false;
+    const readIndex = async (sinceIso: string) => {
+      const rows: any[] = [];
+      for (let from = 0; from < 200000; from += INBOX_PAGE) {
+        let q = (supabase as any).from("inbox_threads").select(INBOX_INDEX_COLS).eq("channel", "sms");
+        if (sinceIso) q = q.gte("updated_at", sinceIso);
+        const { data, error } = await q.order("id", { ascending: true }).range(from, from + INBOX_PAGE - 1);
+        if (error) throw error;
+        const page = Array.isArray(data) ? data : [];
+        rows.push(...page);
+        if (page.length < INBOX_PAGE) break;
+      }
+      return rows;
+    };
+    const publish = () => {
+      if (cancelled) return;
+      const fromServer = Array.from(inboxRowCache.values()).filter((t: any) => Array.isArray(t.messages) && t.messages.length > 0);
         setThreads((prev: any[]) => {
           const byId = new Map(fromServer.map(t => [t.id, t]));
           // ISSUE 1 (round 8) — this used to wholesale-replace an EXISTING
@@ -357,22 +439,96 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
           const nonSms = prev.filter(t => t.channel !== "sms");
           return [...collapseSmsByPhone([...merged, ...localOnlySms]), ...nonSms];
         });
-      } catch (e: any) {
-        console.warn("[Inbox] inbox_threads fetch threw:", e?.message);
+    };
+    const run = async (mode: "quick" | "full", force: Set<string>) => {
+      const full = mode === "full" || !inboxMaxUpdatedAt;
+      // 30 s overlap: a write that committed late with an earlier
+      // updated_at is still caught; unchanged rows are skipped by version.
+      const since = full ? "" : new Date(Math.max(0, Date.parse(inboxMaxUpdatedAt) - 30000)).toISOString();
+      const index = await readIndex(since);
+      if (cancelled) return;
+      let removed = 0;
+      if (full) {
+        inboxLastFullAt = Date.now();
+        const live = new Set(index.map((r: any) => r.id));
+        for (const id of Array.from(inboxRowCache.keys())) if (!live.has(id)) { inboxRowCache.delete(id); removed++; }
+      }
+      for (const r of index) {
+        if (r.updated_at && (!inboxMaxUpdatedAt || Date.parse(r.updated_at) > Date.parse(inboxMaxUpdatedAt))) inboxMaxUpdatedAt = r.updated_at;
+      }
+      const changed = index
+        .filter((r: any) => force.has(r.id) || inboxRowCache.get(r.id)?._v !== inboxRowVersion(r))
+        .sort((a: any, b: any) => (Number(b.last_message_at) || 0) - (Number(a.last_message_at) || 0));
+      if (changed.length === 0) {
+        if (removed > 0 || !publishedOnce) { publishedOnce = true; publish(); }
+        return;
+      }
+      // Newest conversations first, a chunk at a time. The first chunk is
+      // shown as soon as it lands so the top of the list is ready right
+      // away; after that the list is updated every few chunks and at the
+      // end (each update re-saves the list on this device).
+      for (let i = 0, n = 0; i < changed.length; i += INBOX_FETCH_CHUNK, n++) {
+        const ids = changed.slice(i, i + INBOX_FETCH_CHUNK).map((r: any) => r.id);
+        const { data, error } = await (supabase as any).from("inbox_threads").select("*").in("id", ids);
+        if (error) throw error;
+        if (cancelled) return;
+        for (const row of (Array.isArray(data) ? data : [])) inboxRowCache.set(row.id, normalizeInboxThread(row));
+        const last = i + INBOX_FETCH_CHUNK >= changed.length;
+        if (n === 0 || n % 5 === 0 || last) { publishedOnce = true; publish(); }
       }
     };
-    loadInboxThreads();
-    // EGRESS FIX — was an unconditional 3s poll; realtime below already
-    // covers instant updates, this is now just the fallback.
-    // ISSUE 7 (round 2) — widened 10s -> 20s. The realtime subscription
-    // below is the actual instant-update path; this interval only exists to
-    // recover from a missed realtime event, so it doesn't need to be tight.
-    const interval = setInterval(() => { if (shouldPollInbox()) loadInboxThreads(); }, 20000);
-    const channel = (supabase as any)
-      .channel("inbox_threads_changes")
-      .on("postgres_changes", { event: "*", schema: "public", table: "inbox_threads" }, () => { loadInboxThreads(); })
-      .subscribe();
-    return () => { cancelled = true; clearInterval(interval); (supabase as any).removeChannel(channel); };
+    const loadInboxThreads = async (mode: "quick" | "full" = "quick", forceIds: string[] = []) => {
+      if (running) {
+        queued = { mode: queued?.mode === "full" || mode === "full" ? "full" : "quick", force: new Set([...(queued?.force || []), ...forceIds]) };
+        return;
+      }
+      running = true;
+      try {
+        await run(mode, new Set(forceIds));
+      } catch (e: any) {
+        console.warn("[Inbox] inbox_threads load failed — run the inbox_threads SQL if the table is missing:", e?.message || e);
+      } finally {
+        running = false;
+        if (queued && !cancelled) { const q = queued; queued = null; loadInboxThreads(q.mode, Array.from(q.force)); }
+      }
+    };
+    loadRef.current = loadInboxThreads;
+    // Show what this session already has at once, then check the server.
+    if (inboxRowCache.size > 0 && Date.now() - inboxLastFullAt < INBOX_FULL_MS) { publishedOnce = true; publish(); loadInboxThreads("quick"); }
+    else loadInboxThreads("full");
+    let tick = 0;
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      tick++;
+      // Idle (no touch for 5 min) slows the check to ~every 30 s instead of
+      // stopping it, so an Inbox left open on screen still updates.
+      if (!shouldPollInbox() && tick % 4 !== 0) return;
+      loadInboxThreads(Date.now() - inboxLastFullAt > INBOX_FULL_MS ? "full" : "quick");
+    }, INBOX_QUICK_MS);
+    // Realtime: instant when the table is in the supabase_realtime
+    // publication (see supabase/migrations/0111_inbox_realtime.sql). A unique
+    // topic per mount — reusing one name handed back the previous, still-
+    // closing channel, and adding listeners to it throws.
+    let channel: any = null;
+    let debounce: any = null;
+    const pendingForce = new Set<string>();
+    try {
+      channel = (supabase as any)
+        .channel("inbox_threads_changes_" + Math.random().toString(36).slice(2))
+        .on("postgres_changes", { event: "*", schema: "public", table: "inbox_threads" }, (payload: any) => {
+          if (payload?.eventType === "DELETE" && payload?.old?.id) {
+            if (inboxRowCache.delete(payload.old.id)) publish();
+            return;
+          }
+          if (payload?.new?.id) pendingForce.add(payload.new.id);
+          clearTimeout(debounce);
+          debounce = setTimeout(() => { const ids = Array.from(pendingForce); pendingForce.clear(); loadInboxThreads("quick", ids); }, 250);
+        })
+        .subscribe();
+    } catch (e: any) {
+      console.warn("[Inbox] realtime subscribe failed — falling back to polling:", e?.message);
+    }
+    return () => { cancelled = true; clearInterval(interval); clearTimeout(debounce); if (channel) (supabase as any).removeChannel(channel); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Upserts one sms thread's full row to Supabase — called after any local
@@ -731,7 +887,7 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
     if (isGmail) {
       setGmailThreads(prev => prev.map(t => t.id === active ? { ...t, messages: [...t.messages, outMsg] } : t));
     } else {
-      setThreads(prev => prev.map(t => t.id === active ? { ...t, messages: [...t.messages, outMsg] } : t));
+      setThreads(prev => prev.map(t => t.id === active || (t as any).aliasIds?.includes(active) ? { ...t, messages: [...t.messages, outMsg] } : t));
       // ISSUE 1 (round 8) — sync this message to Supabase RIGHT NOW, not only
       // after twilioSend resolves. Previously the message sat in local-only
       // state for the whole duration of the outbound API call; if a realtime
@@ -781,7 +937,11 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
 
   const startNew = async () => {
     if (!newDraft.to.trim() || !newDraft.body.trim()) return;
-    const customer = customers.find(c => c.firstName + " " + c.lastName === newDraft.to.trim() || c.phone?.includes(newDraft.phone) || c.email === newDraft.email);
+    // Was `c.phone?.includes(newDraft.phone)` — an empty phone (email
+    // message) matched the first customer with any phone number.
+    const draftDigits = normalizePhoneDigits(newDraft.phone);
+    const customer = customers.find(c => (draftDigits && normalizePhoneDigits(c.phone) === draftDigits) || (newDraft.email && (c.email || "").toLowerCase() === newDraft.email.trim().toLowerCase()))
+      || customers.find(c => customerDisplayName(c).toLowerCase() === newDraft.to.trim().toLowerCase());
     if (newDraft.channel === "sms" && !newDraft.phone) { toast("Enter a phone number", "error"); return; }
     if (newDraft.channel === "email" && !newDraft.email) { toast("Enter an email", "error"); return; }
     const outMsg = { id: uid(), dir: "out", body: newDraft.body, ts: Date.now(), status: "sending", subject: newDraft.subject };
@@ -807,8 +967,23 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
     if (!existing && newDraft.channel === "sms" && newDraft.phone) {
       try {
         const digits = normalizePhoneDigits(newDraft.phone);
-        const { data } = await (supabase as any).from("inbox_threads").select("*").eq("channel", "sms");
-        const serverMatch = Array.isArray(data) ? data.find((r: any) => normalizePhoneDigits(r.contact_phone) === digits && digits) : null;
+        // Look up just this number (contact_phone_digits, migration 0090)
+        // instead of downloading every conversation — that read also
+        // stopped at 1,000 rows, so the match could be missed.
+        let rows: any[] = [];
+        if (digits) {
+          const byDigits = await (supabase as any).from("inbox_threads").select("*").eq("channel", "sms").eq("contact_phone_digits", digits).limit(5);
+          if (!byDigits.error) rows = byDigits.data || [];
+          else {
+            const cached = Array.from(inboxRowCache.values()).find((t: any) => normalizePhoneDigits(t.contactPhone) === digits);
+            if (cached) rows = [{ id: cached.id }];
+          }
+          if (rows.length && !rows[0].messages) {
+            const one = await (supabase as any).from("inbox_threads").select("*").eq("id", rows[0].id).maybeSingle();
+            rows = one?.data ? [one.data] : [];
+          }
+        }
+        const serverMatch = rows.find((r: any) => normalizePhoneDigits(r.contact_phone) === digits) || null;
         if (serverMatch) existing = normalizeInboxThread(serverMatch);
       } catch (e: any) {
         console.warn("[Inbox] startNew server thread lookup failed, creating new thread:", e?.message);
@@ -1109,10 +1284,26 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
       .then(r => { if (r.failed) toast("Saved here, but failed to sync — " + r.error, "red"); else toast("Customer saved ✓", "green"); })
       .catch((e: any) => toast("Saved here, but failed to sync — " + (e?.message || "unknown error"), "red"));
   };
+  // SPEED — this ran a scan of every customer for every conversation row
+  // on every render (each keystroke in the message box): ~1,300 customers x
+  // ~1,000 conversations. Lookup tables built once per customer-list change.
+  const customerIndex = React.useMemo(() => {
+    const byId = new Map<string, any>(), byEmail = new Map<string, any>(), byPhone = new Map<string, any>();
+    for (const c of customers as any[]) {
+      if (!c) continue;
+      if (c.id) byId.set(c.id, c);
+      const em = String(c.email || "").trim().toLowerCase();
+      if (em && !byEmail.has(em)) byEmail.set(em, c);
+      const ph = normalizePhoneDigits(c.phone);
+      if (ph && !byPhone.has(ph)) byPhone.set(ph, c);
+    }
+    return { byId, byEmail, byPhone };
+  }, [customers]);
   const findCustomer = (t: any) => {
-    if (t.customerId) return customers.find(c => c.id === t.customerId);
-    if (t.contactEmail) return customers.find(c => c.email && c.email.toLowerCase() === t.contactEmail.toLowerCase());
-    if (t.contactPhone) return customers.find(c => c.phone && normalizePhoneDigits(c.phone) === normalizePhoneDigits(t.contactPhone));
+    if (!t) return null;
+    if (t.customerId) return customerIndex.byId.get(t.customerId);
+    if (t.contactEmail) return customerIndex.byEmail.get(String(t.contactEmail).trim().toLowerCase());
+    if (t.contactPhone) return customerIndex.byPhone.get(normalizePhoneDigits(t.contactPhone));
     return null;
   };
   const dateRangeCutoff = (() => {
@@ -1123,19 +1314,41 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
     if (dateRange === "week") return d.getTime() - 6 * 86400000;
     return d.getTime() - 29 * 86400000; // month
   })();
-  const filteredThreads = allThreads
-    .filter(t => showHidden ? hiddenThreadIds.includes(t.id) : !hiddenThreadIds.includes(t.id))
-    .filter(t => channelView === "all" || t.channel === channelView)
-    .filter(t => !unreadOnly || t.unread || t.id === active || (t as any).aliasIds?.includes(active))
-    .filter(t => dateRange === "all" || (t.messages[t.messages.length - 1]?.ts || 0) >= dateRangeCutoff)
-    .filter(t => !search || (t.contactName || "").toLowerCase().includes(search.toLowerCase()) || t.messages.some(m => (m.body || "").toLowerCase().includes(search.toLowerCase())))
-    .sort((a, b) => {
-      if (sortBy === "sender") return (a.contactName || "").localeCompare(b.contactName || "");
-      if (sortBy === "unread") return (b.unread ? 1 : 0) - (a.unread ? 1 : 0);
-      const aLast = a.messages[a.messages.length - 1]?.ts || 0;
-      const bLast = b.messages[b.messages.length - 1]?.ts || 0;
-      return bLast - aLast;
-    });
+  // Search also finds a conversation by phone number (any format) and by
+  // the linked customer's name (same rule as every customer search), not
+  // only by the conversation's saved label. Sorting/previews use the newest
+  // message by time, not whichever was appended last.
+  const filteredThreads = React.useMemo(() => {
+    const q = search.trim();
+    const qLower = q.toLowerCase();
+    const qDigits = /[a-z]/i.test(q) ? "" : q.replace(/\D/g, "");
+    const lastTs = new Map<any, number>();
+    for (const t of allThreads) lastTs.set(t, inboxMsgTs(inboxLastMsg(t)));
+    return allThreads
+      .filter(t => showHidden ? hiddenThreadIds.includes(t.id) : !hiddenThreadIds.includes(t.id))
+      .filter(t => channelView === "all" || t.channel === channelView)
+      .filter(t => !unreadOnly || t.unread || t.id === active || (t as any).aliasIds?.includes(active))
+      .filter(t => dateRange === "all" || (lastTs.get(t) || 0) >= dateRangeCutoff)
+      .filter(t => {
+        if (!q) return true;
+        if (textMatchesSearch(displayName(t) + " " + (t.contactEmail || ""), q)) return true;
+        if (qDigits.length >= 3 && normalizePhoneDigits(t.contactPhone).includes(normalizePhoneDigits(qDigits))) return true;
+        const cust = findCustomer(t);
+        if (cust && customerMatchesSearch(cust, q)) return true;
+        return (t.messages || []).some((m: any) => String(m.body || "").toLowerCase().includes(qLower));
+      })
+      .sort((a, b) => {
+        if (sortBy === "sender") return (displayName(a) || "").localeCompare(displayName(b) || "");
+        if (sortBy === "unread") return ((b.unread ? 1 : 0) - (a.unread ? 1 : 0)) || ((lastTs.get(b) || 0) - (lastTs.get(a) || 0));
+        return (lastTs.get(b) || 0) - (lastTs.get(a) || 0);
+      });
+  }, [threads, gmailThreads, showHidden, hiddenThreadIds, channelView, unreadOnly, active, dateRange, dateRangeCutoff, search, sortBy, nicknameOverrides, customerIndex]); // eslint-disable-line react-hooks/exhaustive-deps
+  // SPEED — draw the list a page at a time (it drew every conversation).
+  const THREAD_LIST_PAGE = 60;
+  const [threadListLimit, setThreadListLimit] = useState(THREAD_LIST_PAGE);
+  useEffect(() => { setThreadListLimit(THREAD_LIST_PAGE); }, [search, channelView, unreadOnly, dateRange, showHidden, sortBy]);
+  const activeIndex = active ? filteredThreads.findIndex(t => t.id === active || (t as any).aliasIds?.includes(active)) : -1;
+  const shownThreads = filteredThreads.slice(0, Math.max(threadListLimit, activeIndex + 1));
   const twilioReady = !!(settings.twilioSid && settings.twilioToken && settings.twilioFrom);
   const emailReady = !!gmailToken;
   const relTime = ts => { const s = Math.floor((Date.now() - ts) / 1000); if (s < 60) return "now"; if (s < 3600) return Math.floor(s/60)+"m"; if (s < 86400) return Math.floor(s/3600)+"h"; return Math.floor(s/86400)+"d"; };
@@ -1225,8 +1438,8 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
             scroll/tap-to-open are untouched. */}
         <div className="flex-1 overflow-y-auto overscroll-x-none [touch-action:pan-y]">
           {filteredThreads.length === 0 && <div className="text-center py-10 text-xs text-white/40">No conversations{search || unreadOnly || channelView !== "all" ? " match these filters" : " yet"}</div>}
-          {filteredThreads.map(t => {
-            const last = t.messages[t.messages.length - 1];
+          {shownThreads.map(t => {
+            const last = inboxLastMsg(t);
             const isActive = t.id === active;
             const cust = findCustomer(t);
             const tags: string[] = Array.isArray(cust?.tags) ? cust.tags : [];
@@ -1294,6 +1507,11 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
               </div>
             </div>;
           })}
+          {filteredThreads.length > shownThreads.length && (
+            <button onClick={() => setThreadListLimit(n => n + THREAD_LIST_PAGE)} className="w-full py-3 text-[11px] text-white/50 hover:text-white hover:bg-white/5 transition">
+              Show more ({filteredThreads.length - shownThreads.length} older)
+            </button>
+          )}
         </div>
       </div>
 
@@ -1372,7 +1590,7 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
                 so even a row that somehow still has duplicate entries (e.g.
                 loaded before this round's fix ran once to self-heal it via
                 syncThreadToSupabase) never visibly shows them twice. */}
-            {dedupeMessages(activeThread.messages).map(m => {
+            {dedupeMessages(activeThread.messages).map((m: any, i: number) => [m, i] as const).sort((x, y) => (inboxMsgTs(x[0]) - inboxMsgTs(y[0])) || (x[1] - y[1])).map(([m]) => m).map(m => {
               const isOut = m.dir === "out";
               return <div key={m.id} className={"group flex items-center gap-1 " + (isOut ? "justify-end" : "justify-start")}>
                 {/* ISSUE 3 (round 9) — per-message copy/delete. Placed on the
@@ -1454,8 +1672,8 @@ export function InboxPage({ threads = [], setThreads, customers = [], setCustome
           <div className="flex gap-2">
             {["sms", "email"].map(ch => <button key={ch} onClick={() => setNewDraft({ ...newDraft, channel: ch })} className={"flex-1 py-2 rounded-xl border text-xs font-medium uppercase transition " + (newDraft.channel === ch ? "bg-red-900/40 border-red-500/50 text-white" : "bg-black/40 border-white/10 text-white/60")}>{ch === "sms" ? "💬 SMS" : "📧 Email"}</button>)}
           </div>
-          <GInput placeholder="Contact name" value={newDraft.to} onChange={e => { const c = customers.find(x => (x.firstName + " " + x.lastName).toLowerCase().startsWith(e.target.value.toLowerCase())); setNewDraft({ ...newDraft, to: e.target.value, phone: c?.phone || newDraft.phone, email: c?.email || newDraft.email }); }} list="contact-names" />
-          <datalist id="contact-names">{customers.map(c => <option key={c.id} value={c.firstName + " " + c.lastName} />)}</datalist>
+          <GInput placeholder="Contact name" value={newDraft.to} onChange={e => { const v = e.target.value; const c: any = v.trim().length >= 2 ? searchCustomers(customers, v, 1)[0] : null; setNewDraft({ ...newDraft, to: v, phone: c?.phone || newDraft.phone, email: c?.email || newDraft.email }); }} list="contact-names" />
+          <datalist id="contact-names">{(newDraft.to.trim().length >= 2 ? searchCustomers(customers, newDraft.to, 30) : []).map((c: any) => <option key={c.id} value={customerDisplayName(c)} />)}</datalist>
           {newDraft.channel === "sms" && <GInput placeholder="Phone (+15551234567)" value={newDraft.phone} onChange={e => setNewDraft({ ...newDraft, phone: e.target.value })} />}
           {newDraft.channel === "email" && <>
             <GInput placeholder="Email address" value={newDraft.email} onChange={e => setNewDraft({ ...newDraft, email: e.target.value })} />

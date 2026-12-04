@@ -69,26 +69,17 @@ const sendCustomerSms = async (ctx: Ctx, toPhone: string, bodyRaw: string, conta
   });
   if (!res.ok) return { ok: false, error: (await res.text().catch(() => "")).slice(0, 200) };
   try {
-    const threads = await sbGet(ctx, `inbox_threads?channel=eq.sms&select=id,contact_phone,messages${ownerScope(ctx)}`);
-    const digits = (toPhone || "").replace(/\D/g, "");
-    const norm = (p: string) => { const d = (p || "").replace(/\D/g, ""); return d.length === 11 && d.startsWith("1") ? d.slice(1) : d; };
-    const existing = threads.find((t: any) => norm(t.contact_phone) === norm(digits));
+    // BUG FIX (crew report: Inbox "not updating the text correctly") — this
+    // read every conversation (one request, so it stopped at 1,000 rows) to
+    // find the customer's thread, and when the thread was past row 1,000 it
+    // inserted a second row for the same number, which the one-per-phone
+    // index (0106) rejects — the text never reached the Inbox. Same atomic
+    // find-or-create every other writer uses.
     const msg = { id: crypto.randomUUID(), dir: "out", body, ts: Date.now(), via: "alfred" };
-    if (existing) {
-      // BUG FIX — atomic append (see append_inbox_message migration) —
-      // this same thread's other loggers (the inbound webhook, the owner
-      // agent's own reply) can write around the same moment; a plain
-      // read-then-write PATCH here could win the race and drop one side.
-      await fetch(`${SUPABASE_URL}/rest/v1/rpc/append_inbox_message`, {
-        method: "POST", headers: { ...ctx.authHeaders, "Content-Type": "application/json" },
-        body: JSON.stringify({ p_thread_id: existing.id, p_message: msg, p_unread: existing.unread !== false }),
-      });
-    } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/inbox_threads`, {
-        method: "POST", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" },
-        body: JSON.stringify({ id: crypto.randomUUID(), channel: "sms", contact_name: contact.name, contact_phone: toPhone, customer_id: contact.customerId, unread: false, messages: [msg], last_message_at: msg.ts, updated_at: new Date().toISOString(), ...(ctx.ownerId ? { owner_id: ctx.ownerId } : {}) }),
-      });
-    }
+    await fetch(`${SUPABASE_URL}/rest/v1/rpc/find_or_create_inbox_thread`, {
+      method: "POST", headers: { ...ctx.authHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ p_owner_id: ctx.ownerId || null, p_channel: "sms", p_contact_phone: toPhone, p_contact_name: contact.name || toPhone, p_customer_id: contact.customerId || null, p_message: msg, p_unread: false }),
+    });
   } catch { /* non-fatal */ }
   return { ok: true };
 };

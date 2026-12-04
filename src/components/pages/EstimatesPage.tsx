@@ -83,6 +83,7 @@ import { AIModelsSection } from "../ui/AIModelsSection";
 import { ChemicalModal } from "../ui/ChemicalModal";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
+import { customerMatchesSearch } from "../../lib/customerSearch";
 
 // Matches DECLINE_REASONS in ClientPortal.tsx — the labels shown to the
 // customer when they pick why they're declining.
@@ -370,7 +371,7 @@ export function EstimatesPage({ estimates = [], setEstimates, customers = [], se
   const [quoteSort, setQuoteSort] = useState<"newest" | "oldest" | "amount_high" | "amount_low" | "expiring">("newest");
   const statusFiltered = filter === "all" ? estimates : estimates.filter(e => e.status === filter);
   const searchFiltered = quoteSearch.trim()
-    ? statusFiltered.filter(e => cn(e.customerId).toLowerCase().includes(quoteSearch.trim().toLowerCase()))
+    ? statusFiltered.filter(e => { const c = customers.find(x => x.id === e.customerId); return !!c && customerMatchesSearch(c, quoteSearch); })
     : statusFiltered;
   const filtered = [...searchFiltered].sort((a, b) => {
     switch (quoteSort) {

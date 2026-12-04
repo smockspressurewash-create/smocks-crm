@@ -12,6 +12,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Bot, Check, ShieldCheck, Search, AlertTriangle, Loader2 } from "lucide-react";
 import { Glass } from "./Glass";
 import { supabase } from "../../lib/supabase";
+import { customerMatchesSearch } from "../../lib/customerSearch";
 import {
   customerAgentConfig, customerKinds, inScope, resolveCustomerPerms, permsPatch, PERM_TEXT,
   type AlfredActMode, type AlfredCustomerPerms, type AlfredCustomerScope,
@@ -189,7 +190,7 @@ export function AlfredCustomersSection({ f, setF, setSettings, customers = [], s
 
   const q = query.trim().toLowerCase();
   const pickList = customers
-    .filter(c => !q || `${c.firstName || ""} ${c.lastName || ""} ${c.phone || ""} ${c.address || ""}`.toLowerCase().includes(q))
+    .filter(c => !q || customerMatchesSearch(c, q))
     .sort((a, b) => `${a.firstName || ""} ${a.lastName || ""}`.localeCompare(`${b.firstName || ""} ${b.lastName || ""}`));
 
   return (
