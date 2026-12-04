@@ -739,6 +739,48 @@ export const repeatDayPatch = (j: any, date: string): { recurringWeekdays?: numb
   return j.recurringWeekdays[0] === wd ? {} : { recurringWeekdays: [wd] };
 };
 
+// Trash day (owner request 2026-12-04, Will: "let's just click what day do
+// we do their trash ... they want to get moved a day later, Saturday").
+// A trash customer's day is a weekday; which week of their cycle it falls in
+// stays the same. These helpers turn "Friday -> Saturday" into a job patch.
+const ymdShift = (ymd: string, days: number): string => {
+  const d = new Date(ymd + "T12:00:00");
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+const weekdayOfYmd = (ymd: string): number => new Date(ymd + "T12:00:00").getDay();
+// The date in the same Monday-to-Sunday week as `ymd` that falls on `wd`
+// (0 = Sunday ... 6 = Saturday). Fri Dec 11 + Saturday = Sat Dec 12.
+export const sameWeekOnWeekday = (ymd: string, wd: number): string =>
+  ymdShift(ymd, ((wd + 6) % 7) - ((weekdayOfYmd(ymd) + 6) % 7));
+// The customer's usual weekday: the day of their usual cycle when this visit
+// was moved for one time only, else the visit's own day.
+export const trashWeekday = (job: any): number | null => {
+  const d = usualCycleDate(job) || String(job?.scheduledDate || "").slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? weekdayOfYmd(d) : null;
+};
+// Moves an open trash visit to weekday `wd` in the same week, and its repeats
+// with it. A one-time-move anchor (usual-cycle tag) moves by the same rule,
+// so the cycle stays in step. When the new day is already past this week the
+// visit goes to the next such day and the tag keeps the cycle where it was.
+// Returns {} when nothing changes.
+export const trashDayPatch = (job: any, wd: number, todayYmd: string = today()): { scheduledDate?: string; tags?: any[]; recurringWeekdays?: number[] } => {
+  const cur = String(job?.scheduledDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cur) || !(wd >= 0 && wd <= 6) || trashWeekday(job) === wd) return {};
+  const usual = usualCycleDate(job);
+  let date = sameWeekOnWeekday(cur, wd);
+  let anchor = usual ? sameWeekOnWeekday(usual, wd) : "";
+  if (date < todayYmd) {
+    anchor = anchor || date;
+    date = ymdShift(todayYmd, (wd - weekdayOfYmd(todayYmd) + 7) % 7);
+  }
+  const tags = Array.isArray(job?.tags) ? job.tags : [];
+  const rest = tags.filter((t: any) => !(typeof t === "string" && t.startsWith(USUAL_CYCLE_TAG)));
+  const nextTags = anchor && anchor !== date ? [...rest, USUAL_CYCLE_TAG + anchor] : rest;
+  const tagsChanged = nextTags.length !== tags.length || nextTags.some((t: any, i: number) => t !== tags[i]);
+  return { scheduledDate: date, ...(tagsChanged ? { tags: nextTags } : {}), ...repeatDayPatch(job, date) };
+};
+
 // True when every job this customer has is a trash can stop. Trash cans sit
 // at the curb, so their screens and forms skip gate code and dog questions
 // (owner request 2026-12-03). The saved values are kept, only hidden.

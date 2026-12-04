@@ -7,9 +7,10 @@
 // (see lib/utils.ts's buildOptimizedRoute), and the public signup link.
 import React, { useState, useEffect } from "react";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
-import { orderDayStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG } from "../../lib/utils";
+import { orderDayStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG, trashDayPatch, trashWeekday } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
 import { DEFAULT_CANS_NOT_OUT_TEXT } from "../../lib/cansNotOut";
+import { customerMatchesSearch } from "../../lib/customerSearch";
 import { jobTaxSplit, taxOf, tolerantJobWrite } from "../../lib/jobWrite";
 import type { Job, Customer, AppSettings } from "../../types";
 import { supabase } from "../../lib/supabase";
@@ -614,17 +615,22 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       if (findErr) throw new Error(findErr.message);
       const openInv = (custInvoices || []).find((e: any) => !e.paidAt);
       const lineItem = { id: uid(), description: feeName, quantity: 1, unitPrice: feeAmount };
+      // Will: sales tax should be added "for everything" — the fee follows
+      // the same trash-can tax switch and rate as the visits themselves.
+      const feeTax = trashTaxOn ? taxOf(feeAmount, trashTaxRate) : 0;
+      const feeTotal = Math.round((feeAmount + feeTax) * 100) / 100;
       if (openInv) {
         const newLineItems = [...(openInv.lineItems || []), lineItem];
-        const newTotal = (Number(openInv.total) || 0) + feeAmount;
+        const newTotal = Math.round(((Number(openInv.total) || 0) + feeTotal) * 100) / 100;
         const newSubtotal = (Number(openInv.subtotal) || 0) + feeAmount;
-        const r = await (supabase as any).from("estimates").update({ lineItems: newLineItems, total: newTotal, subtotal: newSubtotal }).eq("id", openInv.id).select("id");
+        const newTax = Math.round(((Number(openInv.tax) || 0) + feeTax) * 100) / 100;
+        const r = await (supabase as any).from("estimates").update({ lineItems: newLineItems, total: newTotal, subtotal: newSubtotal, tax: newTax }).eq("id", openInv.id).select("id");
         if (r.error || !r.data?.length) throw new Error(r.error?.message || "the server didn't confirm the invoice change");
-        toast?.(`Added ${fmt(feeAmount)} to invoice ✓`, "green");
+        toast?.(`Added ${fmt(feeTotal)} to invoice ✓`, "green");
       } else {
         const newInv = {
           id: uid(), customerId: cust.id, title: feeName,
-          lineItems: [lineItem], subtotal: feeAmount, discount: 0, depositRequired: 0, tax: 0, total: feeAmount,
+          lineItems: [lineItem], subtotal: feeAmount, discount: 0, depositRequired: 0, tax: feeTax, total: feeTotal,
           status: "approved" as const, createdAt: today(), validUntil: daysFromNow(30),
           invoiced: true, invoicedAt: today(), standalone: true,
           // BUG FIX — missing owner_id violated the owner_id-scoped RLS
@@ -634,7 +640,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
         };
         const { error } = await (supabase as any).from("estimates").insert(newInv);
         if (error) throw new Error(error.message);
-        toast?.(`Created a new invoice for ${fmt(feeAmount)} ✓`, "green");
+        toast?.(`Created a new invoice for ${fmt(feeTotal)} ✓`, "green");
       }
       const patch = { inconvenienceFeePendingConfirmation: false };
       setJobs?.((prev: any[]) => prev.map(j => j.id === job.id ? { ...j, ...patch } : j));
@@ -651,8 +657,10 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // ── Editing an already-confirmed schedule (round 15) — pencil action on
   // the read-only "Upcoming Trash Can Jobs" list below. ────────────────────
   const [editingJob, setEditingJob] = useState<Job | null>(null);
-  type EditForm = { scheduledDate: string; recurringFreq: string; cansCount: string; price: string; priceAuto: boolean; discType: "amount" | "percent"; discValue: string; taxOn: boolean; taxRate: number | string };
-  const [editForm, setEditForm] = useState<EditForm>({ scheduledDate: "", recurringFreq: "weekly", cansCount: "1", price: "", priceAuto: true, discType: "amount", discValue: "", taxOn: true, taxRate: 6 });
+  // trashDay: the customer's weekday (0 = Sun ... 6 = Sat). pickDate: the
+  // owner opened "pick an exact date instead", so the date box is used.
+  type EditForm = { scheduledDate: string; recurringFreq: string; cansCount: string; price: string; priceAuto: boolean; discType: "amount" | "percent"; discValue: string; taxOn: boolean; taxRate: number | string; trashDay: number | null; pickDate: boolean };
+  const [editForm, setEditForm] = useState<EditForm>({ scheduledDate: "", recurringFreq: "weekly", cansCount: "1", price: "", priceAuto: true, discType: "amount", discValue: "", taxOn: true, taxRate: 6, trashDay: null, pickDate: false });
   const [savingEdit, setSavingEdit] = useState(false);
 
   const openEditJob = (j: Job) => {
@@ -668,8 +676,14 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       cansCount: String(cans), price: price.toFixed(2), priceAuto: Math.abs(price - cans * costPerCan) < 0.005,
       discType: d0?.type === "percent" ? "percent" : "amount", discValue: d0 ? String(d0.value) : "",
       taxOn, taxRate: Number((j as any).taxRate) > 0 ? Number((j as any).taxRate) : trashTaxRate,
+      trashDay: trashWeekday(j), pickDate: false,
     });
   };
+  // Owner request (Will, 2026-12-04): a repeating customer's schedule is
+  // edited as a weekday ("Trash day"), not a date. Off-schedule, unassigned
+  // and one-time jobs still use a date.
+  const usesTrashDay = (j: Job | null, f: EditForm) => !!j && !!j.scheduledDate && f.recurringFreq !== "one_time" && !f.pickDate
+    && j.status !== "cancelled" && j.status !== "completed" && (j as any).dayAssignmentConfirmed !== false && f.trashDay != null;
 
   // The job a customer card manages: their open one, else their most recent
   // (so an off-schedule customer can be put back on).
@@ -716,16 +730,34 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     if (!editForm.scheduledDate) { toast?.("Pick a date", "yellow"); return; }
     setSavingEdit(true);
     const reactivating = editingJob.status === "cancelled" || editingJob.status === "completed";
+    // Trash day picked as a weekday: the visit moves to that day in the same
+    // week and its repeats follow (trashDayPatch, lib/utils.ts).
+    const byWeekday = usesTrashDay(editingJob, editForm);
+    const dayPatch: any = byWeekday ? trashDayPatch(editingJob, editForm.trashDay as number) : {};
+    const date = byWeekday ? (dayPatch.scheduledDate || editingJob.scheduledDate) : editForm.scheduledDate;
     const patch: any = {
-      scheduledDate: editForm.scheduledDate, cansCount: Math.max(1, parseInt(editForm.cansCount) || 1),
+      cansCount: Math.max(1, parseInt(editForm.cansCount) || 1),
       ...priceJob(Number(editForm.price) || 0, { type: editForm.discType, value: Number(editForm.discValue) || 0 }, editForm.taxOn, Number(editForm.taxRate) || 0),
-      ...freqPatch(editForm.recurringFreq, editForm.scheduledDate),
+      ...dayPatch,
+      scheduledDate: date,
+      ...freqPatch(editForm.recurringFreq, date),
       ...(reactivating ? { status: "scheduled", dayAssignmentConfirmed: true, completedAt: null } : {}),
     };
     const ok = await patchJobs([editingJob.id], patch);
+    // Any other open trash visit this customer has moves to the same day.
+    let othersFailed = 0;
+    if (ok && dayPatch.scheduledDate) {
+      for (const other of trashJobs.filter(x => x.id !== editingJob.id && x.customerId === editingJob.customerId && x.status !== "cancelled" && x.status !== "completed")) {
+        const p = trashDayPatch(other, editForm.trashDay as number);
+        if (p.scheduledDate && !(await patchJobs([other.id], p))) othersFailed++;
+      }
+    }
     setSavingEdit(false);
     if (!ok) return;
-    toast?.(reactivating ? `Back on the schedule — ${editForm.scheduledDate} ✓` : "Job updated ✓", "green");
+    if (date !== editingJob.scheduledDate) { calendarCheckSoon(); setRoute(null); }
+    toast?.(reactivating ? `Back on the schedule — ${dayLabel(date)} ✓`
+      : dayPatch.scheduledDate ? `Trash day is now ${WEEKDAY_NAMES[editForm.trashDay as number]} — next visit ${dayLabel(date)}, and every repeat follows ✓${othersFailed ? ` (${othersFailed} other visit${othersFailed !== 1 ? "s" : ""} didn't move — try again)` : ""}`
+      : "Job updated ✓", othersFailed ? "yellow" : "green");
     setEditingJob(null);
   };
 
@@ -910,6 +942,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // Phones list the next 4 weeks of days; the rest open with "Show more"
   // (owner request 2026-12-03: the phone app must not be overwhelming).
   const [allWeeks, setAllWeeks] = useState(false);
+  const [allRouteDays, setAllRouteDays] = useState(false);
   const isPhone = typeof window !== "undefined" && window.innerWidth < 768;
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [custSearch, setCustSearch] = useState("");
@@ -943,13 +976,13 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   const dayLabel = (date: string) => date ? new Date(date + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }) : "";
   const customerGroups = (() => {
-    const q = custSearch.trim().toLowerCase();
+    const q = custSearch.trim();
     const groups: Record<string, any[]> = {};
     for (const c of trashCanCustomers as any[]) {
-      if (q && !`${c.firstName} ${c.lastName} ${c.address}`.toLowerCase().includes(q)) continue;
+      if (q && !customerMatchesSearch(c, q)) continue;
       const j = customerTrashJob(c.id);
       const active = j && j.status !== "cancelled" && j.status !== "completed";
-      const label = !active ? "Off schedule" : (j as any).dayAssignmentConfirmed === false || !j?.scheduledDate ? "Unassigned" : WEEKDAY_NAMES[new Date(j.scheduledDate + "T12:00:00").getDay()];
+      const label = !active ? "Off schedule" : (j as any).dayAssignmentConfirmed === false || !j?.scheduledDate ? "Unassigned" : WEEKDAY_NAMES[trashWeekday(j) ?? new Date(j.scheduledDate + "T12:00:00").getDay()];
       (groups[label] = groups[label] || []).push(c);
     }
     const order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Unassigned", "Off schedule"];
@@ -1220,7 +1253,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                       </span>
                     </div>
                     <div className="text-[10px] text-white/40 flex items-center gap-1 truncate"><MapPin size={9} className="flex-shrink-0" />{c.address || "No address"}</div>
-                    {custJob && <div className="text-[10px] text-white/30 mt-0.5">{!active ? "Tap to put back on the schedule" : (custJob as any).dayAssignmentConfirmed === false ? "Unassigned — see Planning" : `Next: ${dayLabel(custJob.scheduledDate || "")}${custJob.scheduledTime ? " · " + clock(hhmmToMin(custJob.scheduledTime) ?? 0) : ""}`}</div>}
+                    {custJob && <div className="text-[10px] text-white/30 mt-0.5">{!active ? "Tap to put back on the schedule" : (custJob as any).dayAssignmentConfirmed === false ? "Unassigned — see Planning" : `${custJob.isRecurring && trashWeekday(custJob) != null ? "Trash day: " + WEEKDAY_NAMES[trashWeekday(custJob) as number] + " · " : ""}Next: ${dayLabel(custJob.scheduledDate || "")}${custJob.scheduledTime ? " · " + clock(hhmmToMin(custJob.scheduledTime) ?? 0) : ""}`}</div>}
                   </button>
                   <div className="flex gap-1 flex-shrink-0">
                     {custJob && <button onClick={() => openEditJob(custJob)} className="p-1.5 rounded bg-white/5 text-white/50 hover:text-white" title="Edit"><Edit2 size={11} /></button>}
@@ -1236,9 +1269,44 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       </>}
 
       {tab === "routes" && <>
+      {/* BUG FIX (Will, 2026-12-04: "why does it only say three clients in
+          this one day? It's like at least the seven"). This tab only showed
+          the hand-picked lists below, whose counts never change when the
+          schedule does (new customers, moved days). The route for each day
+          now comes straight from the schedule, the same stops the Schedule
+          tab and the day's map use. */}
+      <Glass className="p-4 space-y-2" data-route-days>
+        <div className="font-semibold text-sm flex items-center gap-2"><RouteIcon size={14} className="text-purple-400" />Route days</div>
+        <div className="text-[10px] text-white/40">Every stop on each day, from your customers' trash days. Tap a day to see its map and order.</div>
+        {(() => {
+          const cycleEnd = daysFromNow(91);
+          const days = upcomingDays.filter(d => d.date <= cycleEnd);
+          if (days.length === 0) return <div className="text-center py-4 text-white/30 text-xs">No trash can days scheduled yet.</div>;
+          const shown = allRouteDays ? days : days.slice(0, 8);
+          return <>
+            <div className="space-y-1.5">
+              {shown.map(({ date, stops }) => {
+                const cans = stops.reduce((n, s) => n + ((s.job as any).cansCount || 1), 0);
+                const names = stops.map(s => cf(s.job.customerId)).filter(Boolean).map((c: any) => `${c.firstName} ${(c.lastName || "").slice(0, 1)}`.trim());
+                return (
+                  <button key={date} data-route-day={date} onClick={() => { setTab("schedule"); setSelectedDay(date); setRouteDate(date); setRoute(null); setRouteNote(""); }}
+                    className="w-full text-left p-2.5 rounded-lg bg-black/30 border border-white/10 hover:border-white/25 text-xs flex items-center gap-3">
+                    <div className="w-20 flex-shrink-0 font-medium">{dayLabel(date)}</div>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-white/80" data-route-day-count>{stops.length} customer{stops.length !== 1 ? "s" : ""} · {cans} can{cans !== 1 ? "s" : ""}{stops.every(s => s.projected) ? " · repeat" : ""}</div>
+                      <div className="text-[10px] text-white/40 truncate">{names.join(", ")}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            {days.length > shown.length && <button onClick={() => setAllRouteDays(true)} className="w-full py-2 rounded-lg border border-white/10 bg-white/5 text-xs text-white/70">Show {days.length - shown.length} more days</button>}
+          </>;
+        })()}
+      </Glass>
       <Glass className="p-4 space-y-3">
-        <div className="font-semibold text-sm flex items-center gap-2"><RouteIcon size={14} className="text-purple-400" />Saved Routes</div>
-        <div className="text-[10px] text-white/40">Named, reusable routes (e.g. "Tuesday West Side") — unlike the same-day builder above, these persist and can be edited any time.</div>
+        <div className="font-semibold text-sm flex items-center gap-2"><RouteIcon size={14} className="text-purple-400" />Saved lists</div>
+        <div className="text-[10px] text-white/40">Hand-picked lists (e.g. "Tuesday West Side"). They only change when you add or remove someone here, so they can differ from the route days above.</div>
         <div className="flex gap-2 flex-col sm:flex-row">
           <GInput placeholder="Route name" value={newRouteName} onChange={(e: any) => setNewRouteName(e.target.value)} className="!text-xs flex-1" />
           <GBtn onClick={createRoute} disabled={creatingRoute} className="!text-xs whitespace-nowrap"><Plus size={12} className="inline mr-1" />{creatingRoute ? "Creating…" : "Create Route"}</GBtn>
@@ -1780,10 +1848,34 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                       {FREQ_OPTIONS.map(o => <option key={o.key} value={o.key} className="bg-black">{o.label}</option>)}
                     </GSel>
                   </div>
+                  {usesTrashDay(editingJob, editForm) ? (() => {
+                    // Owner request (Will): "let's just click what day do we do
+                    // their trash". The week of their cycle stays the same.
+                    const preview = trashDayPatch(editingJob, editForm.trashDay as number).scheduledDate || editingJob.scheduledDate || "";
+                    const moved = preview !== editingJob.scheduledDate;
+                    return (
+                      <div data-trash-day>
+                        <label className="text-xs text-white/60 mb-1 block">Trash day</label>
+                        <div className="grid grid-cols-6 gap-1">
+                          {[1, 2, 3, 4, 5, 6].map(wd => (
+                            <button key={wd} type="button" onClick={() => setEditForm(f => ({ ...f, trashDay: wd }))} data-trash-day-pick={wd}
+                              className={"py-2 rounded-lg border text-xs font-medium transition " + (editForm.trashDay === wd ? "bg-red-600/40 border-red-500/60 text-white" : "bg-black/30 border-white/10 text-white/60 hover:border-white/25")}>
+                              {WEEKDAY_NAMES[wd].slice(0, 3)}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="text-[11px] mt-1.5 text-white/50" data-trash-day-next>
+                          {moved ? <>Next: <span className="line-through text-white/30">{dayLabel(editingJob.scheduledDate || "")}</span> → <span className="text-white">{dayLabel(preview)}</span>, repeats follow. Tap Save.</> : <>Next: {dayLabel(preview)}</>}
+                        </div>
+                        <button type="button" onClick={() => setEditForm(f => ({ ...f, pickDate: true }))} className="text-[10px] text-white/30 hover:text-white/60 mt-1">Pick an exact date instead</button>
+                      </div>
+                    );
+                  })() : (
                   <div>
                     <label className="text-xs text-white/60 mb-1 block">{editForm.recurringFreq === "one_time" ? "Cleaning date" : "Next service date"}</label>
-                    <GInput type="date" value={editForm.scheduledDate} onChange={(e: any) => setEditForm(f => ({ ...f, scheduledDate: e.target.value }))} className="!text-xs w-full" />
+                    <GInput type="date" value={editForm.scheduledDate} onChange={(e: any) => setEditForm(f => ({ ...f, scheduledDate: e.target.value, pickDate: true }))} className="!text-xs w-full" />
                   </div>
+                  )}
                   {/* BUG FIX (owner report) — "it doesn't let me delete that
                       one and do two cans": the box turned an empty value back
                       into 1 on every keystroke, so the 1 could never be
