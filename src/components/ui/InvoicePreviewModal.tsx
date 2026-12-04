@@ -10,6 +10,8 @@ export interface InvoicePreviewData {
   customerName: string;
   address: string;
   amount: number;
+  // Sales tax included in `amount`, named in the email when there is some.
+  tax?: number;
   companyName: string;
   payLink: string;
 }
@@ -33,7 +35,7 @@ export function InvoicePreviewModal({
     if (open && data) {
       setSubject(`Invoice — ${data.companyName}`);
       setBodyText(
-        `Hi ${data.customerName},\n\nThanks for choosing us! Your service at ${data.address} is complete.\n\nAmount due: ${fmt(data.amount)}\n\nYou can view and pay your invoice using the button below.`
+        `Hi ${data.customerName},\n\nThanks for choosing us! Your service at ${data.address} is complete.\n\nAmount due: ${fmt(data.amount)}${Number(data.tax) > 0 ? ` (includes ${fmt(Number(data.tax))} sales tax)` : ""}\n\nYou can view and pay your invoice using the button below.`
       );
     }
   }, [open, data]);

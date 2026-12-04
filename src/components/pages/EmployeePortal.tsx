@@ -1546,7 +1546,9 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
       // Sales tax always on the invoice (lib/salesTax.ts).
       const portalPrice = jobPriceWithTax(job, settings);
       const newInv = {
-        id: uid(), customerId: job.customerId,
+        // jobId links the invoice to its job (paying it marks the job paid;
+        // same as the Invoices page and job popup).
+        id: uid(), customerId: job.customerId, jobId: job.id,
         lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: portalPrice.subtotal }],
         subtotal: portalPrice.subtotal, discount: portalPrice.discount, discounts: job.discounts || [], depositRequired: 0, tax: portalPrice.tax, total: portalPrice.total,
         status: "approved" as const, createdAt: localDateStr(), validUntil: daysFromNow(30), invoiced: true, invoicedAt: localDateStr(),

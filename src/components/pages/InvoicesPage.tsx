@@ -2,6 +2,7 @@
 import { jobTaxSplit, taxOf } from "../../lib/jobWrite";
 import { SalesTaxControl, defaultTaxRate, defaultTaxOn } from "../ui/SalesTaxControl";
 import { jobPriceWithTax } from "../../lib/salesTax";
+import { InvoiceTaxCatchUp } from "../ui/InvoiceTaxCatchUp";
 import { ServiceMultiPicker } from "../ui/ServiceMultiPicker";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
@@ -283,11 +284,18 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
   // one tap instead of retyping the customer + amount.
   const prefillFromJob = (j: any) => {
     const cust = customers.find((c: any) => c.id === j.customerId);
+    // Sales tax (lib/salesTax.ts): the line is the price after discount
+    // WITHOUT tax, and the form's tax switch adds it — j.amount already
+    // includes any tax saved on the job, which used to be taxed twice or
+    // (for jobs priced without it) not at all.
+    const priced = jobPriceWithTax(j, settings);
     setNewInvForm({
       customerId: j.customerId || "",
       title: j.title || j.notes || (cust ? `Service at ${j.address}` : "Service"),
-      items: [{ id: uid(), description: j.notes || j.address || "Service", quantity: 1, unitPrice: Number(j.amount) || 0 }],
+      items: [{ id: uid(), description: j.notes || j.address || "Service", quantity: 1, unitPrice: Math.max(0, Math.round((priced.subtotal - priced.discount) * 100) / 100) }],
     });
+    setInvTaxOn(priced.tax > 0);
+    if (priced.rate > 0) setInvTaxRate(priced.rate);
   };
   const [selected, setSelected] = useState([]);
   const [stripePayInvoice, setStripePayInvoice] = useState<any>(null);
@@ -710,6 +718,10 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
         <Stat icon={Clock} label="Avg Days to Pay" value={avgDaysToPay} />
       </div>
 
+      {/* Will (2026-12-04): invoices made before sales tax was on still had
+          none. One confirm adds it to every unsent, unpaid one. */}
+      <InvoiceTaxCatchUp estimates={estimates} jobs={jobs} customers={customers} settings={settings} setEstimates={setEstimates} toast={toast} />
+
       {/* Completed jobs that haven't been invoiced or marked paid yet */}
       {(needsInvoiceJobs.length > 0 || sentJobs.length > 0) && (
         <Glass className="p-4 !bg-yellow-950/15 !border-yellow-700/30">
@@ -731,7 +743,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                 <div key={j.id} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black/30 border border-white/10">
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium truncate">{cust ? `${cust.firstName} ${cust.lastName}` : j.address}</div>
-                    <div className="text-xs text-white/40">{j.address} · {fmt(j.amount)} · completed {j.completedAt ? new Date(j.completedAt).toLocaleDateString() : j.scheduledDate}</div>
+                    <div className="text-xs text-white/40">{j.address} · {fmt(jobPriceWithTax(j, settings).total)}{jobPriceWithTax(j, settings).tax > 0 ? " incl. tax" : ""} · completed {j.completedAt ? new Date(j.completedAt).toLocaleDateString() : j.scheduledDate}</div>
                   </div>
                   <div className="flex gap-1.5 flex-shrink-0">
                     <button onClick={() => markInvoiceSentManually(j)} title="Already sent this invoice outside the CRM (text, paper, etc.)" className="px-2.5 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/50 hover:text-white text-xs transition">
@@ -750,7 +762,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                 <div key={j.id} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black/15 border border-white/5">
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium truncate text-white/70">{cust ? `${cust.firstName} ${cust.lastName}` : j.address}</div>
-                    <div className="text-xs text-white/30">{j.address} · {fmt(j.amount)}</div>
+                    <div className="text-xs text-white/30">{j.address} · {fmt(jobPriceWithTax(j, settings).total)}</div>
                   </div>
                   <span className="text-[10px] px-2 py-1 rounded-lg bg-green-950/30 border border-green-700/30 text-green-400 flex-shrink-0">✓ Sent {j.invoiceSentAt}</span>
                 </div>
@@ -1180,7 +1192,9 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
         onConfirm={(subject, bodyHtml) => sendInvoiceForJob(previewInvoiceJob, subject, bodyHtml)}
         data={previewInvoiceJob ? (() => {
           const cust = customers.find((c: any) => c.id === previewInvoiceJob.customerId);
-          return { customerName: cust?.firstName || "Customer", address: previewInvoiceJob.address || "", amount: Number(previewInvoiceJob.amount) || 0, companyName: settings?.companyName || "Crew Boss", payLink: "" };
+          // Sales tax: the email says what the invoice will really charge.
+          const priced = jobPriceWithTax(previewInvoiceJob, settings);
+          return { customerName: cust?.firstName || "Customer", address: previewInvoiceJob.address || "", amount: priced.total, tax: priced.tax, companyName: settings?.companyName || "Crew Boss", payLink: "" };
         })() : null}
       />
 
@@ -1203,7 +1217,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                         <div className="text-xs font-medium truncate">{cust ? `${cust.firstName} ${cust.lastName}` : j.address}</div>
                         <div className="text-[10px] text-white/40 truncate">{j.address} · {j.scheduledDate}</div>
                       </div>
-                      <span className="text-xs font-bold text-green-400 flex-shrink-0">{fmt(j.amount)}</span>
+                      <span className="text-xs font-bold text-green-400 flex-shrink-0">{fmt(jobPriceWithTax(j, settings).total)}</span>
                     </button>
                   );
                 })}

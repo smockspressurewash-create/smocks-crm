@@ -2745,10 +2745,11 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
           ? input.lineItems.map((li: any) => ({ id: crypto.randomUUID(), description: li.description, quantity: li.quantity || 1, unitPrice: li.unitPrice || 0 }))
           : [{ id: crypto.randomUUID(), description: input.description || "Service", quantity: 1, unitPrice: Number(input.amount) || 0 }];
         const subtotal = items.reduce((s: number, i: any) => s + i.quantity * i.unitPrice, 0);
-        // Ctx doesn't carry the owner's configured tax rate (a text-Alfred-
-        // only gap vs. the in-app version, which reads settings.taxRate
-        // directly) — 6% matches this app's own default fallback elsewhere.
-        const tax = Math.round(subtotal * 0.06 * 100) / 100;
+        // The business's own sales tax rate (Settings → Business), same as
+        // the in-app create_invoice; 6% only when none is set. Was always 6%.
+        const taxSettings = (await sbGet(ctx, `app_settings?select=data${ownerScope(ctx)}&limit=1`).catch(() => []))?.[0]?.data || {};
+        const taxRate = Number(taxSettings.taxRate) > 0 ? Number(taxSettings.taxRate) : 6;
+        const tax = Math.round(subtotal * taxRate) / 100;
         const total = Math.round((subtotal + tax) * 100) / 100;
         const dep = smsDepositFields(input, total);
         if ("error" in dep) return { error: dep.error };
@@ -3310,6 +3311,11 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         // already ran once when this was queued; running it again would
         // just re-queue the same action forever instead of performing it).
         const result = await executeToolCore(ctx, row.proposed.toolName, row.proposed.input || {});
+        // BUG FIX (Will, 2026-12-04: Alfred said a text "was sent" when
+        // nothing went out) — a failed action came back wrapped in
+        // success:true, so Alfred reported it done. A failure now stays a
+        // failure and the approval stays pending so it can be retried.
+        if (result?.error) return { error: `Approved, but it didn't work: ${result.error}`, actionId: row.id, notDone: true };
         await fetch(`${SUPABASE_URL}/rest/v1/alfred_pending_actions?id=eq.${encodeURIComponent(row.id)}`, {
           method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" },
           body: JSON.stringify({ status: "approved", resolved_at: new Date().toISOString() }),

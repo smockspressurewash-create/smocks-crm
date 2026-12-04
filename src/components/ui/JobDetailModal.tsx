@@ -2388,7 +2388,9 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
         data={(() => {
           const c = customers.find(x => x.id === job.customerId);
           if (!c) return null;
-          return { customerName: c.firstName, address: job.address || "", amount: Number(job.amount) || 0, companyName: settings.companyName || "Crew Boss", payLink: "" };
+          // Sales tax: the email says what the invoice will really charge.
+          const priced = jobPriceWithTax(job, settings);
+          return { customerName: c.firstName, address: job.address || "", amount: priced.total, tax: priced.tax, companyName: settings.companyName || "Crew Boss", payLink: "" };
         })()}
       />
       <StripePaymentModal

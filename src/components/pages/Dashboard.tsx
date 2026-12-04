@@ -66,6 +66,7 @@ import { cansNotOut, cansNotOutDone } from "../../lib/cansNotOut";
 import { trashChecklistOff } from "../../lib/trashChecklist";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { jobPriceWithTax } from "../../lib/salesTax";
+import { InvoiceTaxCatchUp } from "../ui/InvoiceTaxCatchUp";
 import { twilioSend, sendOwnerGmailOnly, logOutboundSmsToInbox, emailShell } from "../../lib/messaging";
 import { showSendReport, okResult, failResult } from "../../lib/sendReport";
 
@@ -204,11 +205,15 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     if (!cust?.email) { console.warn("[SendInvoice] aborting — no email on file for customer", job.customerId); toast?.("Customer has no email on file", "red"); return; }
     setSendingDashInvoiceId(job.id);
     try {
+      // Sales tax always on the invoice (lib/salesTax.ts): added when the job was priced without it.
+      const dashPrice = jobPriceWithTax(job, settings);
       const newInv = {
-        id: uid(), customerId: job.customerId,
-        // Sales tax always on the invoice (lib/salesTax.ts): added when the job was priced without it.
-        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobPriceWithTax(job, settings).subtotal }],
-        subtotal: jobPriceWithTax(job, settings).subtotal, discount: jobPriceWithTax(job, settings).discount, discounts: job.discounts || [], depositRequired: 0, tax: jobPriceWithTax(job, settings).tax, total: jobPriceWithTax(job, settings).total,
+        // BUG FIX (2026-12-04) — jobId was missing here (the Invoices page
+        // and job popup set it), so paying this invoice never marked the job
+        // paid and the invoice couldn't be told apart from an unsent one.
+        id: uid(), customerId: job.customerId, jobId: job.id,
+        lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: dashPrice.subtotal }],
+        subtotal: dashPrice.subtotal, discount: dashPrice.discount, discounts: job.discounts || [], depositRequired: 0, tax: dashPrice.tax, total: dashPrice.total,
         status: "approved" as const, createdAt: today(), validUntil: daysFromNow(30), invoiced: true, invoicedAt: today(),
         // BUG FIX — missing owner_id meant this insert violated the
         // owner_id-scoped RLS policy added by the multi-tenant migration
@@ -224,14 +229,27 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
       // reported success anyway. Await it (with a timeout so a hung request
       // can't strand the button on "Sending…") and throw on failure so the
       // owner actually sees it didn't work.
-      console.log("[SendInvoice] inserting new invoice", newInv.id, "amount", newInv.total);
-      const insertResult = await withTimeout<any>((supabase as any).from("estimates").insert(newInv), 10000, "Invoice save");
-      if (insertResult?.error) {
-        console.error("[SendInvoice] estimate insert failed:", insertResult.error.message);
-        throw new Error("Couldn't save invoice — " + insertResult.error.message);
+      // Sending again (or after a failed email) reuses this job's unpaid
+      // invoice and brings its price (and tax) up to date, the same as the
+      // Invoices page, instead of making a second invoice for the job.
+      const existingInv: any = (estimates || []).find((e: any) => e.jobId === job.id && e.invoiced && !e.paidAt && !e.deletedAt);
+      if (existingInv) {
+        const pricePatch = { lineItems: newInv.lineItems, subtotal: newInv.subtotal, discount: newInv.discount, discounts: newInv.discounts, tax: newInv.tax, total: newInv.total };
+        const upd = await withTimeout<any>((supabase as any).from("estimates").update(pricePatch).eq("id", existingInv.id).select("id"), 10000, "Invoice save");
+        if (upd?.error) throw new Error("Couldn't save invoice — " + upd.error.message);
+        if (!Array.isArray(upd?.data) || upd.data.length === 0) throw new Error("Couldn't save invoice — the server rejected the change");
+        Object.assign(newInv, { id: existingInv.id });
+        setEstimates((prev: any[]) => prev.map((e: any) => e.id === existingInv.id ? { ...e, ...pricePatch } : e));
+      } else {
+        console.log("[SendInvoice] inserting new invoice", newInv.id, "amount", newInv.total);
+        const insertResult = await withTimeout<any>((supabase as any).from("estimates").insert(newInv), 10000, "Invoice save");
+        if (insertResult?.error) {
+          console.error("[SendInvoice] estimate insert failed:", insertResult.error.message);
+          throw new Error("Couldn't save invoice — " + insertResult.error.message);
+        }
+        console.log("[SendInvoice] invoice saved to Supabase ✓");
+        setEstimates((prev: any[]) => [...prev, newInv]);
       }
-      console.log("[SendInvoice] invoice saved to Supabase ✓");
-      setEstimates((prev: any[]) => [...prev, newInv]);
       // FIX 17 — #/portal/ID is the EMPLOYEE portal's route, not a customer
       // invoice view; #/estimate/ID is the public, no-login single-estimate
       // pay/sign portal (ClientPortal).
@@ -1823,6 +1841,8 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
             </button>
             {!needsInvoiceCollapsed && (
               <div>
+                {/* Will (2026-12-04): old invoices with no sales tax — one confirm adds it to every unsent one. */}
+                <InvoiceTaxCatchUp estimates={estimates} jobs={jobs} customers={customers} settings={settings} setEstimates={setEstimates} toast={toast} className="mb-3" />
                 <div className="text-[10px] text-white/40 uppercase tracking-wider mb-1.5">Needs invoice sent ({needsInvoiceJobs.length})</div>
                 <div className="space-y-2">
                   {needsInvoiceJobs.slice(0, 5).map((j: any) => {
@@ -1831,7 +1851,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
                       <div key={j.id} className="flex items-center justify-between gap-3 p-3 rounded-xl bg-black/30 border border-white/10">
                         <div className="min-w-0 flex-1">
                           <div className="text-sm font-medium truncate">{cust ? `${cust.firstName} ${cust.lastName}` : j.address}</div>
-                          <div className="text-xs text-white/40">{j.address} · {fmt(j.amount)}</div>
+                          <div className="text-xs text-white/40">{j.address} · {fmt(jobPriceWithTax(j, settings).total)}{jobPriceWithTax(j, settings).tax > 0 ? " incl. tax" : ""}</div>
                         </div>
                         <div className="flex gap-1.5 flex-shrink-0">
                           <button onClick={() => { setJobs((prev: any[]) => prev.map(x => x.id === j.id ? { ...x, invoiceSentAt: today(), paymentType: x.paymentType || "Invoice" } : x)); toast?.("Marked as sent (outside the CRM)", "green"); }} title="Already sent this invoice outside the CRM" className="px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/50 hover:text-white text-xs transition">
@@ -2192,7 +2212,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
         onConfirm={(subject, bodyHtml) => sendDashInvoice(previewInvoiceJob, subject, bodyHtml)}
         data={previewInvoiceJob ? (() => {
           const cust = customers.find((c: any) => c.id === previewInvoiceJob.customerId);
-          return { customerName: cust?.firstName || "Customer", address: previewInvoiceJob.address || "", amount: Number(previewInvoiceJob.amount) || 0, companyName: settings?.companyName || "Crew Boss", payLink: "" };
+          // Sales tax: the email says what the invoice will really charge.
+          const priced = jobPriceWithTax(previewInvoiceJob, settings);
+          return { customerName: cust?.firstName || "Customer", address: previewInvoiceJob.address || "", amount: priced.total, tax: priced.tax, companyName: settings?.companyName || "Crew Boss", payLink: "" };
         })() : null}
       />
     </div>

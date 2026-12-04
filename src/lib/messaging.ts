@@ -523,7 +523,9 @@ export interface InboxSyncMessage {
 
 export const logOutboundSmsToInbox = async (
   opts: { contactName: string; contactPhone: string; customerId?: string | null; body: string; ownerId?: string | null; via?: string }
-): Promise<void> => {
+): Promise<boolean> => {
+  // Resolves true once the text is in the Inbox, false if it couldn't be
+  // saved there (never throws — the text itself already went out).
   try {
     // via — set for texts the app sent on its own (automations, trash can
     // notices, receipts), shown as a small label in the inbox so they don't
@@ -543,9 +545,11 @@ export const logOutboundSmsToInbox = async (
       p_owner_id: opts.ownerId ?? null, p_channel: "sms", p_contact_phone: opts.contactPhone,
       p_contact_name: opts.contactName, p_customer_id: opts.customerId || null, p_message: newMsg, p_unread: false,
     });
-    if (rpcError) console.warn("[Inbox Sync] find_or_create_inbox_thread failed:", rpcError.message);
+    if (rpcError) { console.warn("[Inbox Sync] find_or_create_inbox_thread failed:", rpcError.message); return false; }
+    return true;
   } catch (e: any) {
     console.warn("[Inbox Sync] failed to log outbound SMS:", e?.message);
+    return false;
   }
 };
 

@@ -1,5 +1,6 @@
 // auto-extracted from Crew Boss OS monolith
 import { filterAudience, AUDIENCE_SCHEMA } from "../../lib/bulkAudience";
+import { pickDraftForSend, chooseRecipients, sendBulkDraft, bulkSendReport, guardBulkReply, type BulkDraft } from "../../lib/alfredBulkText";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -2198,6 +2199,17 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     } catch { return new Map(); }
   })());
   const saveBulkDrafts = () => { try { sessionStorage.setItem(BULK_DRAFTS_KEY, JSON.stringify([...bulkDraftsRef.current.values()].slice(-5))); } catch { /* storage full or blocked */ } };
+  // Will (2026-12-04): Alfred said a bulk text was sent when nothing went
+  // out. A draft now shows as a card with a Send button under Alfred's
+  // reply. Only that button sets this (never the model): it is the owner's
+  // yes for that one draft.
+  const bulkSendApprovedRef = useRef<string | null>(null);
+  const [bulkCardBusy, setBulkCardBusy] = useState<string | null>(null);
+  // Updates the draft card(s) for a draft (sending → sent, with the result).
+  const markBulkCard = (draftId: string, patch: Record<string, any>) => setConversations((prev: any[]) => prev.map((c: any) => {
+    if (!(c.messages || []).some((m: any) => m?.bulkDraft?.draftId === draftId)) return c;
+    return { ...c, messages: c.messages.map((m: any) => m?.bulkDraft?.draftId === draftId ? { ...m, bulkDraft: { ...m.bulkDraft, ...patch } } : m) };
+  }));
   const turnStartRef = useRef(0);
   // Big lists for import (attached spreadsheets, long pastes) are kept here
   // instead of being sent to the model whole — see prepare_import below.
@@ -2218,7 +2230,15 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
       const cap = ALFRED_TOOL_CAPABILITY[name];
       if (cap && alfredCapabilities[cap] === false) {
         __result = { error: `The owner has turned off Alfred's "${cap}" capability in Settings → Alfred → Capabilities — this action can't be performed until they turn it back on.` };
-      } else if (cap && !AUTONOMY_EXEMPT_TOOLS.has(name) && resolveEffectiveAutonomy() !== "manage_everything") {
+      } else if (cap && !AUTONOMY_EXEMPT_TOOLS.has(name) && resolveEffectiveAutonomy() !== "manage_everything"
+        // Bulk texts already wait for the owner: notify_all_customers only
+        // drafts (sends nothing), and send_bulk_text refuses until the owner
+        // has seen the list and answered. Queuing them for approval on top
+        // (ask first) made the owner approve two or three times and left
+        // Alfred saying "sent" while it sat in the queue. The owner's own
+        // tap on the draft card's Send button is never held back.
+        && !(name === "notify_all_customers")
+        && !(name === "send_bulk_text" && (bulkSendApprovedRef.current || resolveEffectiveAutonomy() === "ask_first"))) {
         const autonomy = resolveEffectiveAutonomy();
         const summary = describeActionForOwner(name, inputs);
         if (autonomy === "hold_everything") {
@@ -3783,6 +3803,11 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           // running it again would just re-queue it forever instead of
           // actually performing it).
           const result = await executeToolCore(row.proposed.toolName, row.proposed.input || {});
+          // BUG FIX (Will, 2026-12-04: Alfred said a text "was sent" when
+          // nothing went out) — a failed action came back wrapped in
+          // success:true, so Alfred reported it done. It stays a failure now,
+          // and the approval stays pending so it can be tried again.
+          if (result?.error) return { error: `Approved, but it didn't work: ${result.error}`, actionId: row.id, notDone: true };
           const resolveRes = await (supabase as any).from("alfred_pending_actions").update({ status: "approved", resolved_at: new Date().toISOString() }).eq("id", row.id).select("id");
           if (resolveRes?.error || !Array.isArray(resolveRes?.data) || resolveRes.data.length === 0) console.warn("[Alfred Autonomy] couldn't mark action approved:", resolveRes?.error?.message);
           toast("Action approved");
@@ -4427,19 +4452,24 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
         case "send_bulk_text": {
           // BUG FIX (owner report): the model only sees its own past words,
           // not past tool results, so on the owner's "Send all" it often
-          // passed a draft id it made up. When the id isn't found, use the
-          // latest draft the owner has already seen (made before this reply).
-          let draft = bulkDraftsRef.current.get(String(inputs.draftId || ""));
-          if (!draft) draft = [...bulkDraftsRef.current.values()].filter(d => d.createdAt < turnStartRef.current).sort((a, b) => b.createdAt - a.createdAt)[0];
-          if (!draft) return { error: "No draft is waiting to be sent — draft it again with notify_all_customers, show the owner the list, and wait for their answer." };
-          if (draft.createdAt >= turnStartRef.current) return { error: "Refused: the owner hasn't seen this list yet. Show them the numbered list and wait for their reply before sending." };
-          if (!settings?.twilioSid) return { error: "Twilio isn't configured — add credentials in Settings → API Keys to send real SMS." };
-          const only = new Set<number>((Array.isArray(inputs.only) ? inputs.only : []).map(Number));
-          const exclude = new Set<number>((Array.isArray(inputs.exclude) ? inputs.exclude : []).map(Number));
-          const chosen = draft.recipients.filter((r: any) => only.size ? only.has(r.n) : !exclude.has(r.n));
-          if (!chosen.length) return { error: "With those choices nobody is left to send to." };
+          // passed a draft id it made up. pickDraftForSend (lib/alfredBulkText.ts)
+          // uses the latest draft the owner has already seen, and also the
+          // one they saw when Alfred re-drafted the same text this reply.
+          // A tap on the draft card's Send button (bulkSendApprovedRef, never
+          // set by the model) is the owner's yes on its own.
+          const tapped = bulkSendApprovedRef.current;
+          bulkSendApprovedRef.current = null;
+          const picked = pickDraftForSend([...bulkDraftsRef.current.values()] as BulkDraft[], inputs.draftId ? String(inputs.draftId) : undefined, turnStartRef.current, tapped);
+          if ("error" in picked) return { error: picked.error, sent: 0, notSent: true };
+          const draft = picked.draft;
+          if (!settings?.twilioSid) return { error: "Twilio isn't configured — add credentials in Settings → API Keys to send real SMS. Nothing was sent.", sent: 0, notSent: true };
+          const chosen = chooseRecipients(draft, inputs.only, inputs.exclude);
+          if (!chosen.length) return { error: "With those choices nobody is left to send to. Nothing was sent.", sent: 0, notSent: true };
+          // Taken off the waiting list before sending so a second tap or a
+          // second "send" can't text everyone twice.
           bulkDraftsRef.current.delete(draft.id);
           saveBulkDrafts();
+          markBulkCard(draft.id, { status: "sending" });
           let watchId: string | null = null;
           if (draft.watchReplies?.question && ownerId) {
             watchId = uid();
@@ -4448,22 +4478,29 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
             const w = await (supabase as any).from("owner_records").upsert({ owner_id: ownerId, kind: "reply_watch", id: watchId, data: watch, deleted_at: null }, { onConflict: "owner_id,kind,id" }).select("id");
             if (w?.error || !w?.data?.length) { console.warn("[Alfred] reply watch not saved:", w?.error?.message); watchId = null; }
           }
-          let sent = 0, failed = 0;
-          for (const r of chosen) {
-            const personalized = String(draft.message).replace(/\{\{first_name\}\}/g, r.firstName || "there");
-            try {
-              await twilioSend(settings, r.phone, personalized);
-              logOutboundSmsToInbox({ contactName: r.name, contactPhone: r.phone, customerId: r.customerId, body: personalized }).catch(() => {});
-              sent++;
-            } catch { failed++; }
-            await new Promise(res => setTimeout(res, 100));
+          // Every text that goes out is saved to the Inbox (inbox_threads) and
+          // counted; a failed one keeps its reason.
+          const summary = await sendBulkDraft(draft, chosen, {
+            send: (phone, body) => twilioSend(settings, phone, body),
+            logInbox: (r, body) => logOutboundSmsToInbox({ contactName: r.name, contactPhone: r.phone, customerId: r.customerId, body, ownerId: ownerId || null, via: "alfred" }),
+            concurrency: 3, gapMs: 150,
+            onProgress: (d, t) => { if (t > 10 && d < t && d % 9 === 0) toast(`Texting… ${d}/${t}`); },
+          });
+          if (summary.sent === 0 && summary.testMode === 0) {
+            // Nothing went out: the draft goes back so it can be tried again.
+            bulkDraftsRef.current.set(draft.id, draft);
+            saveBulkDrafts();
           }
-          if (ownerId) {
+          if (ownerId && summary.sent > 0) {
             const campId = uid();
-            (supabase as any).from("owner_records").upsert({ owner_id: ownerId, kind: "campaigns", id: campId, data: { id: campId, name: draft.campaignName || String(draft.message).slice(0, 40), ch: "sms", body: draft.message, status: "sent", createdAt: new Date(draft.createdAt).toISOString(), sentAt: new Date().toISOString(), recipientCount: chosen.length, sentCount: sent, failedCount: failed, deliveryRate: chosen.length ? Math.round((sent / chosen.length) * 100) : 0, matches: chosen.map((r: any) => r.customerId), createdBy: "alfred" }, deleted_at: null }, { onConflict: "owner_id,kind,id" }).then(() => {}, () => {});
+            (supabase as any).from("owner_records").upsert({ owner_id: ownerId, kind: "campaigns", id: campId, data: { id: campId, name: draft.campaignName || String(draft.message).slice(0, 40), ch: "sms", body: draft.message, status: "sent", createdAt: new Date(draft.createdAt).toISOString(), sentAt: new Date().toISOString(), recipientCount: chosen.length, sentCount: summary.sent, failedCount: summary.failed, deliveryRate: chosen.length ? Math.round((summary.sent / chosen.length) * 100) : 0, matches: chosen.map((r: any) => r.customerId), createdBy: "alfred" }, deleted_at: null }, { onConflict: "owner_id,kind,id" }).then(() => {}, () => {});
           }
-          toast(`Alfred texted ${sent} customer${sent !== 1 ? "s" : ""}` + (failed ? ` (${failed} failed)` : "") + " ✓");
-          return { success: true, sent, failed, skipped: draft.recipients.length - chosen.length, watchingReplies: !!watchId };
+          const report = bulkSendReport(summary);
+          markBulkCard(draft.id, { status: summary.sent > 0 || summary.testMode > 0 ? "sent" : "ready", report });
+          toast(summary.sent > 0 ? `Alfred texted ${summary.sent} customer${summary.sent !== 1 ? "s" : ""}` + (summary.failed ? ` (${summary.failed} failed)` : "") + " ✓" : "No texts went out — see Alfred's reply", summary.sent > 0 ? (summary.failed ? "yellow" : "green") : "red");
+          const failedList = summary.results.filter(r => r.status === "failed").map(r => ({ n: r.n, name: r.name, error: r.error }));
+          if (summary.sent === 0 && summary.testMode === 0) return { error: report, sent: 0, failed: summary.failed, failedList, notSent: true };
+          return { success: true, sent: summary.sent, failed: summary.failed, testMode: summary.testMode, skipped: summary.skipped, savedToInbox: summary.sent - summary.notInInbox, failedList, watchingReplies: !!watchId, report };
         }
         case "switch_ai_model": {
           const wanted = String(inputs.provider || "").toLowerCase().trim();
@@ -5196,7 +5233,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     },
     {
       name: "send_bulk_text",
-      description: "Step 2: send a notify_all_customers draft AFTER the owner replied to approve it — exclude = list numbers they said no to, only = the ones they said yes to. Refused if called in the same reply as the draft.",
+      description: "Step 2: send a notify_all_customers draft AFTER the owner replied to approve it — exclude = list numbers they said no to, only = the ones they said yes to. Refused if called in the same reply as the draft. It returns the real result (sent, failed, failedList, report): say it went out ONLY when this returns success with sent > 0, and give the owner its report. Never say a bulk text is sent, sending or on its way from anything else.",
       input_schema: { type: "object", properties: { draftId: { type: "string" }, exclude: { type: "array", items: { type: "number" } }, only: { type: "array", items: { type: "number" } } }, required: ["draftId"] }
     },
     {
@@ -5547,7 +5584,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
         : `\n\nGoogle Workspace: NOT CONNECTED. If the user asks to send email, create calendar events, or manage tasks, tell them to go to Settings → Integrations → Google and connect.`;
       const toolHint = `\n\nFORMATTING: never use markdown — no asterisks for bold/italic (**text** or *text*), no # headers, no markdown bullet/numbered lists. This chat renders plain text only, so markdown symbols show up as literal stray characters like stray asterisks. Write in plain sentences; if you need to list things, use plain lines like "1) ..." or a line break between items, never *, **, -, or #.\n\nCASUAL CONVERSATION: the user can talk to you like a person, not just issue commands — small talk, a joke, venting, a random off-topic question. Actually engage with it in your own personality's voice; never refuse or deflect with something like "I'm not programmed for that" — you're not limited to business tasks, tools are just what you reach for when a request actually needs one. The RESPONSE STYLE/TASK RESULT REPORTING rules below govern how you report a TOOL ACTION's outcome specifically — they don't apply to ordinary conversation, and nothing about them means refusing to chat.\n\nYou have tools available to READ and MODIFY the CRM. USE THEM AGGRESSIVELY — don't just describe what you would do, actually do it.\n\nASK WHEN INFO IS MISSING: using tools aggressively does NOT mean guessing or silently defaulting a value the user never gave you. If a request is missing something a tool actually needs to act correctly — which customer, which date, which employee to assign — ask one short, direct clarifying question instead of calling the tool with a made-up or silently-defaulted value (e.g. schedule_job will default an unspecified date to a few days out — do not let that fire silently; ask "what date?" first if the user didn't give one). Only skip asking when the missing piece has an obviously safe default (e.g. a walkthrough with no stated time) or a tool's own fuzzy-match/suggestions can resolve it on its own (e.g. a slightly misspelled customer name).\n\nRESPONSE STYLE: Do not narrate your reasoning, your plan, or which tool you're about to call ("Let me check...", "I'll create that now...", "First I need to..."). Just call the tool(s) silently and then give the user the final result in 1-3 short sentences. No step-by-step thinking out loud.\n\nVERIFY BEFORE CONFIRMING: every action tool returns either {"success": true, ...} or {"error": "..."}. NEVER say "Done" or "All set" without checking which one came back. If you see an "error" field, tell the user exactly what went wrong and what they could try instead — do not pretend it worked, and do not retry silently. Only confirm success when the tool result actually contains "success": true. NEVER quote a raw database/technical error verbatim (e.g. "could not find the table 'public.x' in the schema cache", a stack trace, a SQL error code) — that means nothing to a business owner. Translate it into one plain sentence about what's actually affected, or if it's from a side check unrelated to what they actually asked (e.g. a background history lookup during a scheduling request), just skip mentioning it and proceed with the real task — don't let it derail or clutter an otherwise-unrelated answer.\n\nTASK RESULT REPORTING — NO PERSONALITY FLAIR: your personality (drill sergeant / butler / quiet pro / savage) shapes how you TALK, not whether a task result is reported straight. The moment you report the outcome of an action tool (schedule_job, create_customer, create_estimate, send_estimate, assign/request crew, etc.), drop the persona voice entirely and state the plain fact: "Job scheduled successfully" / "Failed — [exact error text]" / "Estimate sent to [name] successfully" / "Failed — [exact error text]". No jokes, no military barking, no "sir", no sarcasm on the result line itself — save the personality for ordinary conversation, small talk, and check-ins, never for whether something actually saved.\n\nKEY TOOL RULES:\n- Customer queries → USE search_customers or get_customer_details FIRST\n- Stats requests → USE get_business_stats\n- "What's on the calendar" → USE get_calendar_summary\n- "Who's clocked in / who's working" → USE get_employee_status\n- "Remember/note/don't forget" → USE remember_fact\n- Create estimates, customers, jobs → USE create_estimate/create_customer/schedule_job
 - MULTI-STEP CHAINS (e.g. "create a customer, schedule them a job, and assign Mike"): call tools ONE AT A TIME across separate turns when a later step needs an id/result a real tool call hasn't returned yet (e.g. schedule_job needs the customerId create_customer just returned). Do NOT guess or fabricate an id and call multiple dependent tools in the same turn — wait for each real tool_result before issuing the next dependent call. If a step's result is an "error", STOP the chain right there, tell the user exactly which step failed and why, and do not attempt the remaining steps with made-up data.
-- "Send a quote/estimate to X" → USE create_estimate (if it doesn't exist yet) THEN send_estimate in the same turn — do not just create it and stop, and do not tell the user it was "sent" unless send_estimate actually returned success\n- "Send an invoice to X for $Y" → USE create_invoice THEN send_estimate (pass the returned invoiceId as send_estimate's estimateId) — same two-step pattern as quotes. create_invoice alone does NOT notify the customer.\n- Move or cancel a job → USE reschedule_job/cancel_job\n- "Reschedule X and text/email/let them know" → USE reschedule_job's own \`notify\` param (sms/email/both) in the SAME call — do not call send_reminder separately for this, reschedule_job already handles notifying the customer of their new date.\n- "Add [item] to the checklist" → USE add_checklist_item\n- "Show me the details for X's job" → USE get_job_details\n- "Text/email X and tell them [anything]" → USE send_reminder with the exact wording as the message param — this is not just for payment reminders, use it for any custom message the user dictates\n- NEVER REFUSE TO SEND A MESSAGE: if send_reminder/text_supplier come back "Customer not found" (or similar) because the person isn't in the CRM — a lead, an applicant, a personal contact, anyone — do NOT just report that as a dead end. Ask for their phone number if you don't have it, then USE text_phone_number to send it directly; that tool works for ANY phone number with no customer record required. The owner has full authority to send any message to anyone through their own business number. The only time it's correct to not send something is if you're missing the actual phone number or the exact wording — ask for whichever is missing, then send.\n- After the owner attaches a photo/PDF via the paperclip button and then says to upload/save/attach it to a client → USE attach_file_to_customer (no URL needed, it already knows which file).\n- "Do we have the file/paperwork for X" → USE get_customer_documents. "Text me the [file] for X" → USE text_me_document (real MMS attachment to the owner's own phone, not a description). "What's the card info for X" → USE get_customer_card_info — this only ever returns brand + last 4 digits, never the full number, which is never stored anywhere in this app.\n- "What can you do" / capabilities question → USE list_capabilities and answer from that, don't describe yourself from memory.\n- "Text the customers scheduled on <day>" / "my trash can customers" → USE notify_all_customers with serviceCategory ('trash_can') and jobWeekday ('wednesday') or jobDate — never invent a tag.\n- "Text/message everyone" / "let all my customers know" / any text to more than 2 customers → USE notify_all_customers, which only DRAFTS it: show the owner the numbered list and the sample, ask which to send to, and STOP. After they answer ("all", "not 3", "only 1 and 4"), USE send_bulk_text with their choices. Never send several separate texts to get around this. If the text asks customers a question (birthday, email…), pass watchReplies so answers are saved to their files automatically. Confirm the exact wording first if the owner was vague.\n- WHOLE-CRM QUESTIONS: you can always scan every customer at once — never tell the owner you can only check names they give you. Duplicates → find_duplicate_customers. "Do I have anyone like…" / a vague description → search_customers. "Who's missing info" → customers_missing_info. "Customers who / in / with …" → filter_customers. Report counts first, then the names.
+- "Send a quote/estimate to X" → USE create_estimate (if it doesn't exist yet) THEN send_estimate in the same turn — do not just create it and stop, and do not tell the user it was "sent" unless send_estimate actually returned success\n- "Send an invoice to X for $Y" → USE create_invoice THEN send_estimate (pass the returned invoiceId as send_estimate's estimateId) — same two-step pattern as quotes. create_invoice alone does NOT notify the customer.\n- Move or cancel a job → USE reschedule_job/cancel_job\n- "Reschedule X and text/email/let them know" → USE reschedule_job's own \`notify\` param (sms/email/both) in the SAME call — do not call send_reminder separately for this, reschedule_job already handles notifying the customer of their new date.\n- "Add [item] to the checklist" → USE add_checklist_item\n- "Show me the details for X's job" → USE get_job_details\n- "Text/email X and tell them [anything]" → USE send_reminder with the exact wording as the message param — this is not just for payment reminders, use it for any custom message the user dictates\n- NEVER REFUSE TO SEND A MESSAGE: if send_reminder/text_supplier come back "Customer not found" (or similar) because the person isn't in the CRM — a lead, an applicant, a personal contact, anyone — do NOT just report that as a dead end. Ask for their phone number if you don't have it, then USE text_phone_number to send it directly; that tool works for ANY phone number with no customer record required. The owner has full authority to send any message to anyone through their own business number. The only time it's correct to not send something is if you're missing the actual phone number or the exact wording — ask for whichever is missing, then send.\n- After the owner attaches a photo/PDF via the paperclip button and then says to upload/save/attach it to a client → USE attach_file_to_customer (no URL needed, it already knows which file).\n- "Do we have the file/paperwork for X" → USE get_customer_documents. "Text me the [file] for X" → USE text_me_document (real MMS attachment to the owner's own phone, not a description). "What's the card info for X" → USE get_customer_card_info — this only ever returns brand + last 4 digits, never the full number, which is never stored anywhere in this app.\n- "What can you do" / capabilities question → USE list_capabilities and answer from that, don't describe yourself from memory.\n- "Text the customers scheduled on <day>" / "my trash can customers" → USE notify_all_customers with serviceCategory ('trash_can') and jobWeekday ('wednesday') or jobDate — never invent a tag.\n- "Text/message everyone" / "let all my customers know" / any text to more than 2 customers → USE notify_all_customers, which only DRAFTS it: show the owner the numbered list and the sample, ask which to send to, and STOP. After they answer ("all", "not 3", "only 1 and 4"), USE send_bulk_text with their choices. The draft also shows the owner a Send button, so they may send it themselves. NEVER write that a bulk text was sent, is sending, is going out or is being executed unless send_bulk_text returned success with sent > 0 in this same reply — then quote its numbers. If it returned an error, say plainly that nothing was sent and why. Never send several separate texts to get around this. If the text asks customers a question (birthday, email…), pass watchReplies so answers are saved to their files automatically. Confirm the exact wording first if the owner was vague.\n- WHOLE-CRM QUESTIONS: you can always scan every customer at once — never tell the owner you can only check names they give you. Duplicates → find_duplicate_customers. "Do I have anyone like…" / a vague description → search_customers. "Who's missing info" → customers_missing_info. "Customers who / in / with …" → filter_customers. Report counts first, then the names.
 - PERSONAL VS. BUSINESS: when the owner is working through business tasks (jobs, customers, quotes, scheduling), stay on them — don't bring up sleep, workouts, mood or personal reminders. Accountability (get_accountability_summary) is for check-ins, the morning briefing, weekly reflections, or when they ask. Personal reminders ("remind me to call Mom Sunday at 6", "every weekday at 7 remind me to stretch") → USE set_followup_reminder like any other reminder.
 - Photos, screenshots or PDFs of receipts, bills, bank/card statements, revenue reports or tax paperwork → once you've read them, USE log_expense for each expense (one per receipt, one per statement line), log_income for money coming in, and remember_fact for tax figures (form, year, totals). Say what you imported with counts and totals.
 - "Create a campaign" → USE create_campaign (or notify_all_customers when they want it sent). "Every customer gets a coupon on their birthday" → USE set_birthday_offer; to collect birthdays first, notify_all_customers with onlyMissing "birthday" and watchReplies saveField "birthday".
@@ -5796,7 +5833,9 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
               // the model (which can then tell the user plainly) instead of
               // freezing the whole conversation.
               const toolResults = await Promise.all(result.toolUses.map(async tu => {
-                const r = await withTimeout<any>(executeTool(tu.name, tu.input || {}), 30000, tu.name)
+                // A bulk text to dozens of people takes longer than 30s; cutting
+                // it off made Alfred guess whether it had gone out.
+                const r = await withTimeout<any>(executeTool(tu.name, tu.input || {}), tu.name === "send_bulk_text" ? 10 * 60000 : 30000, tu.name)
                   .catch((e: any) => ({ error: (e?.message || String(e)) + " — the action may or may not have actually completed; check the relevant page before retrying." }));
                 localTraces.push({ tool: tu.name, input: tu.input, result: r });
                 return { type: "tool_result", tool_use_id: tu.id, content: JSON.stringify(r) };
@@ -5907,6 +5946,19 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
       // tool. Strip any such note from what the owner sees and saves.
       finalText = stripToolNotes(finalText);
       if (!finalText) finalText = "Done.";
+      // Will (2026-12-04): Alfred wrote "Executing the deployment to all 36
+      // clients right now!" and nothing was sent. He may only say a bulk text
+      // went out when send_bulk_text really ran this turn; its real counts
+      // are added to the reply, and a claim with no send behind it is
+      // replaced with the truth (lib/alfredBulkText.ts guardBulkReply).
+      finalText = guardBulkReply(finalText, toolTraces, bulkDraftsRef.current.size);
+      // The draft just made this turn gets a card with a Send button, so the
+      // owner's yes doesn't depend on Alfred understanding a reply.
+      const draftTrace: any = [...toolTraces].reverse().find((t: any) => t?.tool === "notify_all_customers" && t?.result?.draftId);
+      const bulkDraftCard = draftTrace && bulkDraftsRef.current.has(draftTrace.result.draftId) ? {
+        draftId: draftTrace.result.draftId, count: draftTrace.result.recipientCount, sample: draftTrace.result.sample,
+        list: draftTrace.result.list, more: draftTrace.result.more, status: "ready",
+      } : undefined;
       // Only show the final answer — no self-identifying model footer (it was
       // showing up redundantly) and no tool-trace text appended to the visible
       // message. modelUsed/toolTraces/failoverChain are still stored as
@@ -5927,7 +5979,7 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
         toast("Your first AI choice didn't answer — used " + (MODELS_MAP[modelUsed]?.name || modelUsed) + " instead", "yellow");
       }
       const alfredMsgId = uid();
-      appendMessage({ id: alfredMsgId, role: "alfred", content: displayText, timestamp: Date.now(), toolTraces, modelUsed, failoverChain });
+      appendMessage({ id: alfredMsgId, role: "alfred", content: displayText, timestamp: Date.now(), toolTraces, modelUsed, failoverChain, ...(bulkDraftCard ? { bulkDraft: bulkDraftCard } : {}) });
 
       // FEATURE — "if I message Alfred and go out of the app, and Alfred
       // responds while I'm not in it, it should give a notification... if I
@@ -6166,6 +6218,26 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
     if (!urls.length) return text;
     setAttachProgressLabel("Opening the Google Sheet…");
     try { return [text, ...(await Promise.all(urls.map(stashGoogleSheet)))].join("\n\n"); } finally { setAttachProgressLabel(""); }
+  };
+  // The draft card's Send button: sends that exact draft (no model in the
+  // loop) and posts the real per-person result as Alfred's next message.
+  const sendBulkFromCard = async (draftId: string) => {
+    if (bulkCardBusy || loading) return;
+    setBulkCardBusy(draftId);
+    bulkSendApprovedRef.current = draftId;
+    let r: any;
+    try { r = await executeTool("send_bulk_text", { draftId }); }
+    catch (e: any) { r = { error: e?.message || String(e) }; }
+    finally { bulkSendApprovedRef.current = null; setBulkCardBusy(null); }
+    const err = r?.error ? String(r.error).replace(/^Refused:\s*/i, "") : "";
+    const text = r?.report || (err ? (/^Nothing was sent/i.test(err) ? err : "Nothing was sent: " + err) : "Nothing was sent.");
+    if (r?.error) markBulkCard(draftId, { status: bulkDraftsRef.current.has(draftId) ? "ready" : "gone", report: text });
+    appendMessage({ id: uid(), role: "alfred", content: text, timestamp: Date.now(), toolTraces: [{ tool: "send_bulk_text", input: { draftId }, result: r }] });
+  };
+  const cancelBulkDraft = (draftId: string) => {
+    bulkDraftsRef.current.delete(draftId);
+    saveBulkDrafts();
+    markBulkCard(draftId, { status: "cancelled" });
   };
   const sendMessage = async (overrideText?: string) => {
     const raw = (overrideText ?? input);
@@ -6937,6 +7009,38 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
                           </button>
                         </div>
                       )}
+                      {/* Will (2026-12-04): a bulk text draft gets a real Send
+                          button. Nothing goes out until it's tapped (or the
+                          owner replies "send"), and the result shown is the
+                          real count from the send itself. */}
+                      {(m as any).bulkDraft && (() => {
+                        const bd = (m as any).bulkDraft;
+                        const waiting = bd.status === "ready" && bulkDraftsRef.current.has(bd.draftId);
+                        const busy = bulkCardBusy === bd.draftId || bd.status === "sending";
+                        return (
+                          <div data-bulk-draft-card className="clear-both pt-1.5">
+                            <div className="rounded-xl border border-amber-700/40 bg-amber-950/20 p-3 text-xs space-y-2 max-w-md">
+                              <div className="font-semibold text-amber-200">Text to {bd.count} customer{bd.count !== 1 ? "s" : ""} — {bd.status === "sent" ? "sent" : bd.status === "cancelled" ? "not sent (cancelled)" : busy ? "sending…" : waiting ? "not sent yet" : "not sent"}</div>
+                              {bd.sample && <div className="text-white/70 italic whitespace-pre-wrap">"{bd.sample}"</div>}
+                              {Array.isArray(bd.list) && bd.list.length > 0 && (
+                                <details className="text-white/50"><summary className="cursor-pointer">Who gets it</summary>
+                                  <div className="mt-1 max-h-32 overflow-y-auto">{bd.list.join(" · ")}{bd.more ? ` · and ${bd.more} more` : ""}</div>
+                                </details>
+                              )}
+                              {bd.report && <div data-bulk-draft-result className="text-white/80 whitespace-pre-wrap">{bd.report}</div>}
+                              {waiting && (
+                                <div className="flex gap-2">
+                                  <button data-bulk-draft-send disabled={busy || loading} onClick={() => sendBulkFromCard(bd.draftId)} className="text-xs px-3 py-1.5 rounded-lg bg-green-900/40 border border-green-700/50 text-green-200 hover:bg-green-900/60 transition disabled:opacity-40 flex items-center gap-1.5">
+                                    <Send size={12} />{busy ? "Sending…" : `Send to ${bd.count}`}
+                                  </button>
+                                  <button data-bulk-draft-cancel disabled={busy} onClick={() => cancelBulkDraft(bd.draftId)} className="text-xs px-3 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/60 hover:text-white transition disabled:opacity-40">Don't send</button>
+                                </div>
+                              )}
+                              {!waiting && !busy && bd.status === "ready" && <div className="text-white/40">This draft isn't waiting anymore (sent, cancelled or over a day old). Ask Alfred to draft it again.</div>}
+                            </div>
+                          </div>
+                        );
+                      })()}
                       {!isUser && (
                         <div className="flex items-center gap-1 mt-1 opacity-0 hover:opacity-100 transition">
                           <button onClick={() => { navigator.clipboard?.writeText(m.content); toast("Copied"); }} className="p-1 text-white/40 hover:text-white text-[10px]"><Copy size={10} /></button>
