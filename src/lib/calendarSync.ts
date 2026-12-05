@@ -244,7 +244,13 @@ export async function reconcileGoogleCalendar(opts: { jobs: any[]; customers: an
     const token = await getFreshOwnerGoogleToken(settings).catch(() => null);
     if (!token) return null;
     const today = localToday();
-    const timeMin = new Date(today + "T00:00:00").toISOString();
+    // BUG FIX (trash audit 2026-12-05) — this only looked from today on. When
+    // the scheduler moved a missed trash stop to its next visit (or any
+    // screen moved a job whose event this tab never saw), the event stayed on
+    // the old, past day and the new day had no event at all. Events back to
+    // 120 days ago are checked too, so such an event is moved to the job's
+    // date. Past events of finished jobs are left alone (see below).
+    const timeMin = new Date(new Date(today + "T00:00:00").getTime() - 120 * 86400000).toISOString();
     const timeMax = new Date(Date.now() + 120 * 86400000).toISOString();
     const events = (await listGCalEventsRange(token, timeMin, timeMax)).filter(ev => ev.status !== "cancelled" && eventJobId(ev));
     if (events.length === 0) return out;

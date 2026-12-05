@@ -5,7 +5,8 @@
 // customer always gets a text saying so (wording set by the owner in Trash
 // Cans -> Settings, trashCansNotOutText). The cans-not-out fee works as it
 // did before: with a saved card it's charged and the text says so; with no
-// card nothing is charged. The stop stays open. Used by the crew/owner trash
+// card nothing is charged and the fee is flagged for the office to collect
+// (Trash Cans page). The stop stays open. Used by the crew/owner trash
 // stop screen (EmployeePortal) and the owner's My Work card (Dashboard).
 //
 // "Skip" (customer cancelled or rescheduled) is lib/skipVisit.ts and sends
@@ -14,6 +15,7 @@ import { chargeSavedPaymentMethod } from "./stripe";
 import { twilioSend, logOutboundSmsToInbox } from "./messaging";
 import { fmt, localDateStr, uid, withTimeout } from "./utils";
 import { taxOf } from "./jobWrite";
+import { fetchServerJob } from "./jobStatusGuard";
 import { defaultTaxRate } from "../components/ui/SalesTaxControl";
 
 export const DEFAULT_CANS_NOT_OUT_TEXT = "Hi {first}, we stopped by for your trash can cleaning today but your cans weren't at the curb, so we couldn't clean them. — {company}";
@@ -57,8 +59,14 @@ export async function cansNotOut(o: {
   const hasCard = !!(customer.savedPaymentMethodId && customer.stripeCustomerId);
   const willCharge = o.canCharge && hasCard;
   const name = `${customer.firstName || ""} ${customer.lastName || ""}`.trim() || "this customer";
-  const what = [customer.phone ? "text them" : "", willCharge ? `charge the ${feeLabel}` : ""].filter(Boolean).join(" and ");
+  const what = [customer.phone ? "text them" : "", willCharge ? `charge the ${feeLabel}` : `save the ${feeLabel} for the office to collect`].filter(Boolean).join(" and ");
   if (!window.confirm(`Cans not out at ${name}'s?${what ? ` We'll ${what}.` : " (No phone on file, so no text.)"}`)) return false;
+  // BUG FIX (trash audit 2026-12-05) — the "already done" check only read
+  // this screen's copy of the stop, so the owner's phone and the crew's (or
+  // an old screen) could each text the customer and charge the fee. Ask the
+  // server too before texting or charging.
+  const live = await fetchServerJob(job.id);
+  if (live && cansNotOutDone({ ...job, ...live })) { toast?.("Cans not out was already sent for this stop (on another device)", "yellow"); return false; }
 
   let charged = false;
   if (willCharge) {
@@ -82,13 +90,21 @@ export async function cansNotOut(o: {
     }
   }
 
-  const bits = [texted ? "customer texted" : customer.phone ? "text failed" : "no phone on file", charged ? `${fmt(feeAmount)} ${feeName} charged` : willCharge ? "fee charge failed, flagged" : ""].filter(Boolean).join(", ");
-  const patch: any = { commLog: [...(Array.isArray(job.commLog) ? job.commLog : []), { id: uid(), type: "note", date: localDateStr(), note: `${NOTE_MARK} — ${bits}` }] };
+  // BUG FIX (trash audit 2026-12-05) — with no card on file (or a crew login
+  // that can't charge cards) the fee was neither charged nor flagged, so it
+  // was never collected; the crew screen's old fee button flagged it, and the
+  // Trash Cans page's "fees needing collection" list expects it. It is
+  // flagged for the office now whenever it wasn't charged.
+  const bits = [texted ? "customer texted" : customer.phone ? "text failed" : "no phone on file",
+    charged ? `${fmt(feeAmount)} ${feeName} charged` : willCharge ? "fee charge failed, flagged for the office" : hasCard ? "fee flagged for the office (this login can't charge cards)" : "fee flagged for the office (no card on file)"].join(", ");
+  const log = Array.isArray(live?.commLog) ? live!.commLog! : Array.isArray(job.commLog) ? job.commLog : [];
+  const patch: any = { commLog: [...log, { id: uid(), type: "note", date: localDateStr(), note: `${NOTE_MARK} — ${bits}` }] };
   if (charged) Object.assign(patch, { inconvenienceFeeCharged: feeAmount, inconvenienceFeeChargedAt: new Date().toISOString(), inconvenienceFeePendingConfirmation: false });
-  else if (willCharge) patch.inconvenienceFeePendingConfirmation = true;
+  else patch.inconvenienceFeePendingConfirmation = true;
   let res: any = null;
   try { res = await saveJob(patch); } catch (e) { res = { error: e }; }
   if (res?.error && charged) toast?.(`Charged ${fmt(feeAmount)}, but not recorded on the job. Tell the office so it isn't charged twice.`, "yellow");
-  else if (texted || charged) toast?.(`Cans not out — ${bits} ✓`, "green");
-  return texted || charged;
+  else if (res?.error) toast?.(`Cans not out — ${bits}, but it didn't save on the stop: ${res.error?.message || "unknown error"}`, "yellow");
+  else toast?.(`Cans not out — ${bits} ✓`, "green");
+  return texted || charged || !res?.error;
 }

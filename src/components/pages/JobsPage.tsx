@@ -27,6 +27,7 @@ import { trashChecklistOff } from "../../lib/trashChecklist";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
+import { bookNextVisit } from "../../lib/finishVisit";
 import { twilioSend, sendEmail, emailShell, emailButton, getFreshOwnerGoogleToken, logOutboundSmsToInbox } from "../../lib/messaging";
 import { supabase } from "../../lib/supabase";
 import { deleteByIds } from "../../lib/dbBulk";
@@ -381,6 +382,11 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
     if (ns === "completed" && before && before.status !== "completed") {
       // Card on file charged when the stop is finished (lib/autoCharge.ts).
       chargeOnFinish({ job: { ...before, ...statusPatch(ns), ...extra }, customer: customers.find((c: any) => c.id === before.customerId) || null, settings, saveJob: (id, p) => saveJobStatus([id], p as any), toast });
+      // BUG FIX (trash audit 2026-12-05) — only the Complete button booked a
+      // repeating job's next visit; finishing by swipe didn't, and the
+      // customer dropped off the schedule. Every finish here books it now,
+      // once (lib/finishVisit.ts: not when this tab or the server has it).
+      bookNextVisit({ job: { ...before, ...extra }, jobs, setJobs, toast, ownerId });
       const crewOf = (x: any) => (Array.isArray(x?.crew) ? x.crew : []).map((m: any) => String(m?.id ?? m?.employeeId ?? m)).filter(Boolean);
       const mine = crewOf(before);
       const sameRun = jobs.filter((x: any) => {
@@ -1316,7 +1322,24 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
         <span className="text-sm font-semibold text-purple-300">{bulkSelected.length} selected</span>
         <div className="flex gap-2 flex-wrap">
           {/* BUG FIX (audit 2026-11-17) — bulk status change only changed the screen; now saved. */}
-          {["scheduled", "in_progress", "completed", "cancelled"].map(s => <GBtn key={s} onClick={() => { saveJobStatus([...bulkSelected], s === "cancelled" ? { status: s, cancelledAt: new Date().toISOString() } : statusPatch(s)); setBulkSelected([]); toast("Updated " + bulkSelected.length + " jobs"); }} variant="ghost" className="!text-xs capitalize">{s.replace("_", " ")}</GBtn>)}
+          {["scheduled", "in_progress", "completed", "cancelled"].map(s => <GBtn key={s} onClick={async () => {
+            const picked = jobs.filter((x: any) => bulkSelected.includes(x.id));
+            saveJobStatus([...bulkSelected], s === "cancelled" ? { status: s, cancelledAt: new Date().toISOString() } : statusPatch(s)); setBulkSelected([]); toast("Updated " + bulkSelected.length + " jobs");
+            // BUG FIX (trash audit 2026-12-05) — marking jobs completed here
+            // never booked their next visits, so those repeating customers
+            // dropped off the schedule. Each is booked once (lib/finishVisit.ts),
+            // one after another so two jobs of one customer can't both book.
+            // No card is charged from a bulk change (it is used to tidy up
+            // old jobs); charge from the job itself.
+            if (s === "completed") {
+              let list: any[] = jobs;
+              for (const x of picked) {
+                if (x.status === "completed" || !x.isRecurring) continue;
+                const r = await bookNextVisit({ job: x, jobs: list, setJobs, ownerId });
+                if (r.result === "booked") list = [...list, { id: "_booked_" + x.id, customerId: x.customerId, serviceCategory: x.serviceCategory, title: x.title, status: "scheduled", scheduledDate: r.nextDate }];
+              }
+            }
+          }} variant="ghost" className="!text-xs capitalize">{s.replace("_", " ")}</GBtn>)}
           <button onClick={async () => {
             let sent = 0, failed = 0;
             for (const jid of bulkSelected) {
@@ -1772,66 +1795,9 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
                 {tab === "in_progress" && (() => { return <><GBtn onClick={() => {
                   if (j.clockInAt) clockOut(j);
                   move(j.id, "completed");
-                  // FEATURE 3 — was gated on j.recurringFreq being set, which
-                  // only the "preset" schedule mode ever populates; the newer
-                  // days/weeks/months/weekdays modes have no recurringFreq at
-                  // all, so this would silently skip auto-scheduling for them.
-                  // computeNextRecurringDate (lib/utils.ts) is the single
-                  // shared calculation for every mode.
-                  // BUG FIX (audit 2026-11-17) — tapping Complete twice (or on two
-                  // devices) booked the next visit twice. Skip it when this job
-                  // was already done, or the same visit already exists that day.
-                  const nextDateCheck = j.isRecurring ? computeNextRecurringDate(j, j.scheduledDate) : "";
-                  const nextVisitExists = !!nextDateCheck && jobs.some((x: any) => x.id !== j.id && x.customerId === j.customerId && x.scheduledDate === nextDateCheck && x.status !== "cancelled" && (x.serviceCategory || "") === ((j as any).serviceCategory || "") && (x.title || "") === ((j as any).title || ""));
-                  if (j.isRecurring && j.status !== "completed" && !nextVisitExists) {
-                    const nextDate = nextDateCheck;
-                    // BLOCKER 8 (mobile round 9) — this only ever called
-                    // setJobs (LOCAL state) with no Supabase insert at all —
-                    // unlike EmployeePortal.tsx's own createRecurringJob,
-                    // which does insert. The very next 3s/10s refetch poll
-                    // (App.tsx's refetchData, which merges Supabase's jobs
-                    // over local state) had nothing server-side to merge in,
-                    // so the "auto-scheduled" job silently vanished from the
-                    // owner's own view within seconds — and, since it never
-                    // reached the jobs table, it could never have shown up
-                    // in the employee portal (which reads straight from
-                    // Supabase) either. This is why completing a recurring
-                    // job from here specifically ("commercial jobs" are
-                    // usually owner-managed, not completed via the field
-                    // portal) never produced a job employees could see.
-                    // stripLegacyJobFields — `j` is an existing job object that
-                    // may still carry a poisoned organizationId/org_id field
-                    // from before that bug was reverted (see lib/utils.ts); a
-                    // bare {...j} spread would carry it into this brand-new
-                    // row and fail the insert below.
-                    // BUG FIX (audit 2026-11-17) — the next visit copied this visit's
-                    // cans-not-out fee; nextVisitBase drops it.
-                    const nextJob: any = { ...nextVisitBase(j), id: uid(), googleEventId: null, status: "scheduled", scheduledDate: nextDate, loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null, checklist: (j.checklist || []).map(ck => ({ ...ck, done: false })), preChecklist: (j.preChecklist || []).map((ck: any) => ({ ...ck, done: false })), duringChecklist: (j.duringChecklist || []).map((ck: any) => ({ ...ck, done: false })), postChecklist: (j.postChecklist || []).map((ck: any) => ({ ...ck, done: false })), commLog: [], photos: [], videos: [], chemicalsUsed: [], paymentStatus: undefined, amountCollected: undefined, owner_id: ownerId };
-                    console.log("[Recurring] auto-scheduling next occurrence for", nextDate, "— crew:", nextJob.crew);
-                    setJobs(prev => [...prev.map(x => x.id === j.id ? { ...x, status: "completed" } : x), nextJob]);
-                    (supabase as any).from("jobs").insert(nextJob)
-                      .then(async (r: any) => {
-                        if (r?.error) {
-                          // FIX 14 — an unrecognized column (completedAt/videos
-                          // are newer, optional additions — see migration
-                          // 0015) makes PostgREST reject the WHOLE row, not
-                          // just that field, so the recurring job never
-                          // reached Supabase at all and the employee (who
-                          // reads jobs straight from Supabase) never saw it —
-                          // even though "crew" was populated correctly the
-                          // whole time. Retry with a conservative column set
-                          // known to exist so the job (and its crew) still
-                          // lands even before that migration is run.
-                          console.error("[Recurring] insert failed:", r.error.message, "— retrying with core columns");
-                          const { completedAt, videos, ...coreJob } = nextJob;
-                          const retry = await (supabase as any).from("jobs").insert(coreJob);
-                          if (retry?.error) { console.error("[Recurring] core-column retry also failed:", retry.error.message); toast("Next job auto-scheduled locally, but failed to sync — " + retry.error.message, "red"); }
-                          else toast("Next recurring job auto-scheduled for " + nextDate + " ✓");
-                        }
-                        else toast("Next recurring job auto-scheduled for " + nextDate + " ✓");
-                      })
-                      .catch((e: any) => { console.error("[Recurring] insert threw:", e?.message); toast("Next job auto-scheduled locally, but failed to sync — " + (e?.message || "unknown error"), "red"); });
-                  }
+                  // The next visit of a repeating job is booked by move()
+                  // (lib/finishVisit.ts bookNextVisit), the same for every
+                  // way a job is finished on this page, once.
                 }} className="flex-1 text-xs !py-1.5">Complete</GBtn>
                 <button onClick={() => setJobs(jobs.map(x => x.id === j.id ? { ...x, isCash: !x.isCash } : x))} title={j.isCash ? "Mark as card/check" : "Mark as cash payment"} className={"px-2.5 py-1.5 rounded-lg border text-xs transition " + (j.isCash ? "bg-green-900/40 border-green-700/50 text-green-300" : "bg-black/40 border-white/10 text-white/50 hover:text-green-400")}>💵</button>
                 </>; })()}                {tab === "completed" && <div className="flex items-center gap-2 flex-1">

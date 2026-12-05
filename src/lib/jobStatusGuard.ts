@@ -36,9 +36,10 @@ export const mergeGuarded = (job: any, patch: Record<string, any>) => {
 // follow-ups run, so a second device (or a phone showing an old screen)
 // that taps Finish on a stop already finished elsewhere doesn't charge the
 // card, text the next customer or book the next visit a second time.
-export const fetchServerJob = async (jobId: string, ms = 6000): Promise<{ status?: string; paymentStatus?: string; completedAt?: string | null } | null> => {
+// Also the cans-not-out fee state, so a second device can't charge it twice.
+export const fetchServerJob = async (jobId: string, ms = 6000): Promise<{ status?: string; paymentStatus?: string; completedAt?: string | null; inconvenienceFeeCharged?: number | null; inconvenienceFeePendingConfirmation?: boolean | null; commLog?: any[] } | null> => {
   try {
-    const read = (supabase as any).from("jobs").select("id,status,paymentStatus,completedAt").eq("id", jobId).limit(1);
+    const read = (supabase as any).from("jobs").select("id,status,paymentStatus,completedAt,inconvenienceFeeCharged,inconvenienceFeePendingConfirmation,commLog").eq("id", jobId).limit(1);
     const r: any = await Promise.race([read, new Promise(res => setTimeout(() => res(null), ms))]);
     const row = Array.isArray(r?.data) ? r.data[0] : null;
     return row || null;
@@ -51,12 +52,27 @@ export const finishedOnServer = (row: { status?: string } | null) => row?.status
 // True when the next visit of a repeating job is already booked on the
 // server (same customer, day and kind of job), so finishing the same stop
 // twice (double tap, two devices) never books it twice.
+// BUG FIX (trash audit 2026-12-05):
+// - it asked for a "title" column no migration creates; where the jobs table
+//   has none, the read fails and this always said "not booked". It now reads
+//   whole rows and compares titles only when both have one.
+// - a trash can customer has one visit at a time: any open trash visit after
+//   the finished one counts as booked, not only one on the exact date (a
+//   leftover old stop finished late, or a visit moved for one time only,
+//   gave a different date and booked a second visit).
 export const nextVisitBookedOnServer = async (job: any, nextDate: string, ms = 6000): Promise<boolean> => {
   if (!job?.customerId || !nextDate) return false;
   try {
-    const read = (supabase as any).from("jobs").select("id,status,serviceCategory,title").eq("customerId", job.customerId).eq("scheduledDate", nextDate);
+    const trash = job.serviceCategory === "trash_can";
+    const from = String(job.scheduledDate || "").slice(0, 10);
+    let read = (supabase as any).from("jobs").select("*").eq("customerId", job.customerId);
+    read = trash && from ? read.eq("serviceCategory", "trash_can").gt("scheduledDate", from) : read.eq("scheduledDate", nextDate);
     const r: any = await Promise.race([read, new Promise(res => setTimeout(() => res(null), ms))]);
     const rows: any[] = Array.isArray(r?.data) ? r.data : [];
-    return rows.some(x => x.id !== job.id && x.status !== "cancelled" && (x.serviceCategory || "") === (job.serviceCategory || "") && (x.title || "") === (job.title || ""));
+    const sameTitle = (x: any) => !x.title || !job.title || x.title === job.title;
+    // (The exact-date read already matched the date; a trash visit only
+    // counts while it is still to come.)
+    return rows.some(x => x.id !== job.id && x.status !== "cancelled" && (x.serviceCategory || "") === (job.serviceCategory || "") && sameTitle(x)
+      && (!(trash && from) || (x.status !== "completed" && !x.completedAt)));
   } catch { return false; }
 };

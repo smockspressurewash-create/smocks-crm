@@ -7,7 +7,7 @@
 // (see lib/utils.ts's buildOptimizedRoute), and the public signup link.
 import React, { useState, useEffect } from "react";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
-import { orderDayStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG, trashDayPatch, trashWeekday } from "../../lib/utils";
+import { orderDayStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG, trashDayPatch, trashWeekday, nextVisitBase } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
 import { DEFAULT_CANS_NOT_OUT_TEXT, cansNotOutFee } from "../../lib/cansNotOut";
 import { customerMatchesSearch } from "../../lib/customerSearch";
@@ -34,6 +34,9 @@ import { AddPhoneInline, saveCustomerPhone } from "../ui/AddPhoneInline";
 import { showSendReport, okResult, failResult, skipResult, type SendResult } from "../../lib/sendReport";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { skipVisitPlan } from "../../lib/skipVisit";
+import { customerVisit, liveTrashRows, visitDates, visitFinished, visitAttended, visitStale, nextVisitDate, repeatChoice } from "../../lib/trashVisits";
+import { invoiceLockedForTax } from "../../lib/salesTax";
+import { fetchServerJob } from "../../lib/jobStatusGuard";
 
 const FREQ_OPTIONS = [
   { key: "one_time", label: "One-time" },
@@ -42,7 +45,12 @@ const FREQ_OPTIONS = [
   { key: "monthly", label: "Monthly" },
   { key: "quarterly", label: "Quarterly" },
 ];
-const freqLabel = (j: any) => j?.isRecurring ? (FREQ_OPTIONS.find(f => f.key === j.recurringFreq)?.label || "Recurring") : "One-time";
+// BUG FIX (trash audit 2026-12-05) — the label (and the edit box's Service
+// menu) went by recurringFreq alone. A 13-week repeat whose recurringFreq was
+// missing or out of date showed "Weekly"/"Recurring", and saving any edit
+// (price, cans, crew note) turned the customer into a weekly one. Both now
+// read the repeat rule itself (lib/trashVisits.ts repeatChoice).
+const freqLabel = (j: any) => j?.isRecurring ? (FREQ_OPTIONS.find(f => f.key === repeatChoice(j))?.label || "Recurring") : "One-time";
 // Repeats are counted from the visit's own weekday, so a quarterly stop
 // stays on its route day (the old 90-day preset drifted a day or two every
 // time, and saving an edit turned an imported 13-week repeat back into it).
@@ -54,7 +62,16 @@ const RouteMap = React.lazy(() => import("../ui/RouteMap"));
 
 export function TrashCanPage({ jobs = [], customers = [], setCustomers, employees = [], settings = {} as AppSettings, setSettings, setJobs, toast, ownerId, markRecentlyDeleted }: { jobs?: Job[]; customers?: Customer[]; setCustomers?: any; employees?: any[]; settings?: AppSettings; setSettings?: any; setJobs?: any; toast?: any; ownerId?: string; markRecentlyDeleted?: (table: "jobs" | "customers" | "estimates" | "chemicals", ids: string[]) => void }) {
   const trashJobs = jobs.filter((j: any) => j.serviceCategory === "trash_can");
-  const upcoming = trashJobs.filter(j => j.status !== "cancelled" && j.status !== "completed").sort((a, b) => (a.scheduledDate || "").localeCompare(b.scheduledDate || ""));
+  // BUG FIX (trash audit 2026-12-05) — every row not marked completed or
+  // cancelled counted as a visit to come, including past stops the crew
+  // started or finished that were never closed (status stuck at "in
+  // progress"). Those were counted, projected onto later days and picked by
+  // the customer cards. The schedule is now the visits still to come
+  // (lib/trashVisits.ts liveTrashRows).
+  const upcoming = liveTrashRows(trashJobs, today()).sort((a, b) => (a.scheduledDate || "").localeCompare(b.scheduledDate || ""));
+  // Not on the schedule: taken off, finished, or a past visit that was
+  // started and never closed (its next visit is booked from it).
+  const offSchedule = (j: any) => !j || j.status === "cancelled" || visitFinished(j) || visitStale(j, today());
   const [routeDate, setRouteDate] = useState(today());
   const [route, setRoute] = useState<any[] | null>(null);
 
@@ -110,7 +127,9 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
         // BUG FIX — the new customer's job was saved but never added to this
         // page, so they were missing from the day (and from "Optimize this
         // day") until the next refresh.
-        setJobs?.((prev: any[]) => prev.some((j: any) => j.id === autoJob.id) ? prev : [...prev, { ...autoJob, ...(data?.assignedDay ? { scheduledDate: data.scheduledDate, dayAssignmentConfirmed: true, ...repeatDayPatch(autoJob, data.scheduledDate) } : {}) }]);
+        // `placed` = the repeat and tags the server saved (it also lines the
+        // repeat up with the cycle week), so this copy matches the saved job.
+        setJobs?.((prev: any[]) => prev.some((j: any) => j.id === autoJob.id) ? prev : [...prev, { ...autoJob, ...(data?.assignedDay ? { scheduledDate: data.scheduledDate, dayAssignmentConfirmed: true, ...repeatDayPatch(autoJob, data.scheduledDate), ...(data?.placed || {}) } : {}) }]);
         toast?.(data?.assignedDay ? `Added ✓ — placed on the ${data.assignedDay} route, first service ${data.scheduledDate}` : "Added — no existing route to auto-place on yet, assign a day in Planning below", data?.assignedDay ? "green" : "yellow");
       } else {
         const { data: savedCust, error: custErr } = await (supabase as any).from("customers").insert({ ...customerPayload, owner_id: ownerId }).select().single();
@@ -329,7 +348,9 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   const cancelStop = async (job: any) => {
     const c = cf(job.customerId);
     const name = c ? `${c.firstName} ${c.lastName}`.trim() : "this customer";
-    const plan = skipVisitPlan(job);
+    // The customer's other visits, so a leftover stop next to an already
+    // booked next visit is cancelled instead of becoming a second visit.
+    const plan = skipVisitPlan(job, "customer cancelled", today(), trashJobs);
     const msg = plan.nextDate
       ? `${name} cancelled the ${dayLabel(job.scheduledDate)} cleaning?\n\nThis visit is skipped and nothing is charged. Their next visit stays on the schedule: ${dayLabel(plan.nextDate)}.`
       : `Cancel ${name}'s ${dayLabel(job.scheduledDate)} cleaning? It's a one-time job, so it comes off the schedule.`;
@@ -587,6 +608,15 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     // The charge and the save now report separately.
     let charged = false;
     try {
+      // BUG FIX (trash audit 2026-12-05) — this page's copy can be old: the
+      // fee may have been charged or put on an invoice on another device (or
+      // by the crew) since. Ask the server first.
+      const live = await fetchServerJob(job.id);
+      if (live && (Number(live.inconvenienceFeeCharged) > 0 || live.inconvenienceFeePendingConfirmation === false)) {
+        setJobs?.((prev: any[]) => prev.map(j => j.id === job.id ? { ...j, inconvenienceFeeCharged: live.inconvenienceFeeCharged, inconvenienceFeePendingConfirmation: false } : j));
+        toast?.("This fee was already collected (charged or put on an invoice) — nothing charged.", "yellow");
+        return;
+      }
       await chargeSavedPaymentMethod(cust.stripeCustomerId, cust.savedPaymentMethodId, Math.round(feeAmount * 100), "usd", feeName, undefined, job.owner_id || ownerId);
       charged = true;
       const patch = { inconvenienceFeeCharged: feeAmount, inconvenienceFeeChargedAt: new Date().toISOString(), inconvenienceFeePendingConfirmation: false };
@@ -610,17 +640,30 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const cust = cf(job.customerId);
     if (!cust) { toast?.("Customer not found", "red"); return; }
     const feeName = (settings as any)?.trashCanInconvenienceFeeName || "Cans Not Out Fee";
-    const feeAmount = Number((settings as any)?.trashCanInconvenienceFeeAmount) || 15;
+    // Will: sales tax should be added "for everything" — the fee follows
+    // the same trash-can tax switch and rate as the visits themselves
+    // (lib/cansNotOut.ts, the same amounts the stop screen charges).
+    const { base: feeAmount, tax: feeTax, total: feeTotal } = cansNotOutFee(settings);
     setAddingToInvoiceId(job.id);
     try {
+      // Already charged or invoiced on another device: don't add it twice.
+      const live = await fetchServerJob(job.id);
+      if (live && (Number(live.inconvenienceFeeCharged) > 0 || live.inconvenienceFeePendingConfirmation === false)) {
+        setJobs?.((prev: any[]) => prev.map(j => j.id === job.id ? { ...j, inconvenienceFeeCharged: live.inconvenienceFeeCharged, inconvenienceFeePendingConfirmation: false } : j));
+        toast?.("This fee was already collected (charged or put on an invoice) — nothing added.", "yellow");
+        return;
+      }
       const { data: custInvoices, error: findErr } = await (supabase as any).from("estimates").select("*").eq("customerId", cust.id).eq("invoiced", true);
       if (findErr) throw new Error(findErr.message);
-      const openInv = (custInvoices || []).find((e: any) => !e.paidAt);
+      // BUG FIX (trash audit 2026-12-05) — "open" meant any invoice without
+      // a paid date, so the fee was added to invoices the customer had
+      // already been sent, had viewed or had partly paid (the total they saw
+      // changed under them). Only an invoice nobody has seen or paid gets it
+      // now (same rule as adding sales tax, lib/salesTax.ts); otherwise the
+      // fee gets an invoice of its own.
+      const custJobs = jobs.filter((x: any) => x.customerId === cust.id);
+      const openInv = (custInvoices || []).find((e: any) => !invoiceLockedForTax(e, e.jobId ? jobs.find((x: any) => x.id === e.jobId) || null : null, custJobs));
       const lineItem = { id: uid(), description: feeName, quantity: 1, unitPrice: feeAmount };
-      // Will: sales tax should be added "for everything" — the fee follows
-      // the same trash-can tax switch and rate as the visits themselves.
-      const feeTax = trashTaxOn ? taxOf(feeAmount, trashTaxRate) : 0;
-      const feeTotal = Math.round((feeAmount + feeTax) * 100) / 100;
       if (openInv) {
         const newLineItems = [...(openInv.lineItems || []), lineItem];
         const newTotal = Math.round(((Number(openInv.total) || 0) + feeTotal) * 100) / 100;
@@ -673,8 +716,13 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const d0: any = ((j as any).discounts || [])[0];
     // Tax stays off only on a job where the owner turned it off (taxRate 0).
     const taxOn = sp.tax > 0 || ((j as any).taxRate !== 0 && trashTaxOn);
+    // Off the schedule after a finished (or started, never closed) visit:
+    // suggest that visit's next repeat date, not its old date.
+    const off = offSchedule(j);
+    const suggested = !off ? j.scheduledDate : j.status !== "cancelled" && j.isRecurring ? nextVisitDate(j, today()) : "";
     setEditForm({
-      scheduledDate: j.scheduledDate && j.status !== "cancelled" ? j.scheduledDate : today(), recurringFreq: j.isRecurring ? (j.recurringFreq || "weekly") : "one_time",
+      // "" (a repeat the menu has no choice for) keeps the job's repeat as is.
+      scheduledDate: suggested || today(), recurringFreq: j.isRecurring ? repeatChoice(j) : "one_time",
       cansCount: String(cans), price: price.toFixed(2), priceAuto: Math.abs(price - cans * costPerCan) < 0.005,
       discType: d0?.type === "percent" ? "percent" : "amount", discValue: d0 ? String(d0.value) : "",
       taxOn, taxRate: Number((j as any).taxRate) > 0 ? Number((j as any).taxRate) : trashTaxRate,
@@ -686,15 +734,17 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // edited as a weekday ("Trash day"), not a date. Off-schedule, unassigned
   // and one-time jobs still use a date.
   const usesTrashDay = (j: Job | null, f: EditForm) => !!j && !!j.scheduledDate && f.recurringFreq !== "one_time" && !f.pickDate
-    && j.status !== "cancelled" && j.status !== "completed" && (j as any).dayAssignmentConfirmed !== false && f.trashDay != null;
+    && !offSchedule(j) && (j as any).dayAssignmentConfirmed !== false && f.trashDay != null;
 
-  // The job a customer card manages: their open one, else their most recent
-  // (so an off-schedule customer can be put back on).
-  const customerTrashJob = (customerId: string): Job | undefined => {
-    const mine = trashJobs.filter(j => j.customerId === customerId);
-    return mine.find(j => j.status !== "cancelled" && j.status !== "completed")
-      || [...mine].sort((a, b) => (b.scheduledDate || "").localeCompare(a.scheduledDate || ""))[0];
-  };
+  // The job a customer card manages: their next visit, else a missed one,
+  // else their most recent (so an off-schedule customer can be put back on).
+  // BUG FIX (trash audit 2026-12-05) — it took the first row in the list that
+  // wasn't completed or cancelled. That was often a past stop left "in
+  // progress" (started or finished, never closed) instead of the customer's
+  // real next visit, so picking a trash day moved that old visit to next
+  // week (a second cleaning that cycle, gone from the day it happened) and
+  // the "Next:" line showed a past date.
+  const customerTrashJob = (customerId: string): Job | undefined => customerVisit(trashJobs, customerId, today());
 
   const patchJobs = async (ids: string[], patch: any): Promise<boolean> => {
     setJobs?.((prev: any[]) => prev.map(j => ids.includes(j.id) ? { ...j, ...patch } : j));
@@ -709,7 +759,9 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // one time only. Each moved stop keeps its usual cycle, so its next visit is
   // still counted from the original date.
   const moveDayOnce = async (date: string, stops: { job: any; projected?: boolean }[]) => {
-    const jobsToMove = stops.filter(s => !s.projected && s.job.status === "scheduled").map(s => s.job);
+    // Never a stop the crew started or finished (a finish whose status was
+    // flipped back still has its finish time): that visit happened.
+    const jobsToMove = stops.filter(s => !s.projected && s.job.status === "scheduled" && !visitFinished(s.job) && !visitAttended(s.job)).map(s => s.job);
     if (jobsToMove.length === 0) { toast?.("Nothing to move — these are repeat visits or already done.", "yellow"); return; }
     const d0 = new Date(date + "T12:00:00"); d0.setDate(d0.getDate() + 7);
     const suggested = d0.toISOString().slice(0, 10);
@@ -732,7 +784,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     if (!editingJob) return;
     if (!editForm.scheduledDate) { toast?.("Pick a date", "yellow"); return; }
     setSavingEdit(true);
-    const reactivating = editingJob.status === "cancelled" || editingJob.status === "completed";
+    const reactivating = offSchedule(editingJob);
     // Trash day picked as a weekday: the visit moves to that day in the same
     // week and its repeats follow (trashDayPatch, lib/utils.ts).
     const byWeekday = usesTrashDay(editingJob, editForm);
@@ -746,7 +798,18 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       ...freqPatch(editForm.recurringFreq, date),
       ...(reactivating ? { status: "scheduled", dayAssignmentConfirmed: true, completedAt: null } : {}),
     };
-    const ok = await patchJobs([editingJob.id], patch);
+    let ok: boolean;
+    if (reactivating && editingJob.status !== "cancelled") {
+      // BUG FIX (trash audit 2026-12-05) — putting a customer back on the
+      // schedule re-dated their last visit: a finished visit turned back into
+      // a scheduled one (gone from their history, revenue and "done" counts),
+      // or a visit the crew started was moved off the day it happened. The
+      // new visit is now its own job, a clean copy of the last one; the old
+      // visit stays as it was.
+      ok = await bookVisitFrom(editingJob, patch);
+    } else {
+      ok = await patchJobs([editingJob.id], patch);
+    }
     // Note for the crew (Will, 2026-12-04: "trash cans behind their house").
     // Saved as the customer's notes, which My Work and the crew's stop screen
     // already show, so it follows every repeat visit automatically.
@@ -759,10 +822,14 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) noteFailed = r?.error?.message || "the server didn't confirm it";
     }
     if (noteFailed) toast?.(`Schedule saved, but the crew note didn't save — ${noteFailed}`, "red");
-    // Any other open trash visit this customer has moves to the same day.
+    // Any other visit to come this customer has moves to the same day.
+    // BUG FIX (trash audit 2026-12-05) — "other open visit" included past
+    // stops left "in progress" (started or finished, never closed); those
+    // were moved to next week too, as extra visits. Only visits still to
+    // come move now (lib/trashVisits.ts liveTrashRows).
     let othersFailed = 0;
     if (ok && dayPatch.scheduledDate) {
-      for (const other of trashJobs.filter(x => x.id !== editingJob.id && x.customerId === editingJob.customerId && x.status !== "cancelled" && x.status !== "completed")) {
+      for (const other of liveTrashRows(trashJobs, today()).filter(x => x.id !== editingJob.id && x.customerId === editingJob.customerId)) {
         const p = trashDayPatch(other, editForm.trashDay as number);
         if (p.scheduledDate && !(await patchJobs([other.id], p))) othersFailed++;
       }
@@ -776,12 +843,40 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     setEditingJob(null);
   };
 
+  // A new visit for a customer who is off the schedule after a finished (or
+  // started, never closed) visit: a clean copy of that visit (no payment,
+  // invoice, photos or notes of its own), with the edit box's changes.
+  // Not when the server already has a visit coming for them (the scheduler
+  // books the next visit automatically, so it may have done so already).
+  const bookVisitFrom = async (from: any, patch: any): Promise<boolean> => {
+    const r0: any = await (supabase as any).from("jobs").select("id,scheduledDate,status,completedAt")
+      .eq("customerId", from.customerId).eq("serviceCategory", "trash_can").gte("scheduledDate", today()).in("status", ["scheduled", "in_progress"]);
+    const coming = Array.isArray(r0?.data) ? r0.data.find((x: any) => !x.completedAt) : null;
+    if (coming) { toast?.(`They already have a visit on ${dayLabel(String(coming.scheduledDate || ""))} — refresh the page to see it.`, "yellow"); return false; }
+    const row: any = { ...nextVisitBase(from), ...patch, id: uid(), status: "scheduled", completedAt: null, dayAssignmentConfirmed: true };
+    if (!row.owner_id && ownerId) row.owner_id = ownerId;
+    const r: any = await tolerantJobWrite(row, x => (supabase as any).from("jobs").insert(x).select("id"));
+    if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) { toast?.(`Couldn't save — ${r?.error?.message || "the server didn't confirm it"}`, "red"); return false; }
+    setJobs?.((prev: any[]) => [...prev, row]);
+    return true;
+  };
+
   // Stops service but keeps the customer and their history.
   const takeOffSchedule = async (j: Job) => {
     const c = cf(j.customerId);
     if (!window.confirm(`Take ${c ? c.firstName + " " + c.lastName : "this customer"} off the trash can schedule? Their upcoming cleanings stop; the customer stays in your records and can be put back on later.`)) return;
-    const openIds = trashJobs.filter(x => x.customerId === j.customerId && x.status !== "cancelled" && x.status !== "completed").map(x => x.id);
-    const ok = await patchJobs(openIds.length ? openIds : [j.id], { status: "cancelled", isRecurring: false, cancelReason: "Removed from trash can schedule" });
+    // BUG FIX (trash audit 2026-12-05) — every row not marked completed was
+    // cancelled, including past visits the crew finished or started whose
+    // status was left "in progress": those visits vanished from the
+    // customer's history. Visits still to come are cancelled; visits that
+    // happened stay as they are and only stop repeating, so the scheduler
+    // books no next visit from them.
+    const mine = trashJobs.filter(x => x.customerId === j.customerId && x.status !== "cancelled");
+    const toCancel = mine.filter(x => !visitFinished(x) && !visitStale(x, today())).map(x => x.id);
+    const stopRepeat = mine.filter(x => !toCancel.includes(x.id) && x.isRecurring).map(x => x.id);
+    let ok = true;
+    if (toCancel.length) ok = await patchJobs(toCancel, { status: "cancelled", isRecurring: false, cancelReason: "Removed from trash can schedule" });
+    if (ok && stopRepeat.length) ok = await patchJobs(stopRepeat, { isRecurring: false });
     if (ok) { toast?.("Taken off the schedule ✓", "green"); setEditingJob(null); }
   };
 
@@ -818,18 +913,13 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const start = today();
     const end = daysFromNow(HORIZON_DAYS);
     const byDate: Record<string, { job: Job; projected: boolean }[]> = {};
-    for (const j of trashJobs) {
-      if (j.status === "cancelled" || j.status === "completed" || !j.scheduledDate) continue;
-      if ((j as any).dayAssignmentConfirmed === false) continue;
-      let d = j.scheduledDate;
-      let projected = false;
-      for (let i = 0; i < 60 && d <= end; i++) {
-        if (d >= start) (byDate[d] = byDate[d] || []).push({ job: j, projected });
-        if (!j.isRecurring) break;
-        const next = computeNextRecurringDate(j as any, d);
-        if (next <= d) break;
-        d = next; projected = true;
-      }
+    // BUG FIX (trash audit 2026-12-05) — a past stop left "in progress"
+    // (started or finished, never closed), or one finished whose status was
+    // flipped back, was projected forward too: the customer showed on days
+    // they have no visit, and those days got "day of" texts. Only visits
+    // still to come are projected now (the same rows the scheduler texts).
+    for (const j of liveTrashRows(trashJobs, start)) {
+      visitDates(j, end).forEach((d, i) => { if (d >= start) (byDate[d] = byDate[d] || []).push({ job: j, projected: i > 0 }); });
     }
     return Object.keys(byDate).sort().map(date => {
       const seen = new Set<string>();
@@ -996,7 +1086,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     for (const c of trashCanCustomers as any[]) {
       if (q && !customerMatchesSearch(c, q)) continue;
       const j = customerTrashJob(c.id);
-      const active = j && j.status !== "cancelled" && j.status !== "completed";
+      const active = !offSchedule(j);
       const label = !active ? "Off schedule" : (j as any).dayAssignmentConfirmed === false || !j?.scheduledDate ? "Unassigned" : WEEKDAY_NAMES[trashWeekday(j) ?? new Date(j.scheduledDate + "T12:00:00").getDay()];
       (groups[label] = groups[label] || []).push(c);
     }
@@ -1035,7 +1125,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                 <div key={j.id} className="p-2.5 rounded-lg bg-black/40 border border-yellow-800/20 flex flex-col sm:flex-row sm:items-center gap-2">
                   <div className="flex-1 min-w-0 text-xs">
                     <div className="font-medium truncate">{c ? `${c.firstName} ${c.lastName}` : "Customer"}</div>
-                    <div className="text-white/40 truncate">{j.address} · {fmt(Number((settings as any)?.trashCanInconvenienceFeeAmount) || 15)} fee</div>
+                    {/* The amount "Charge Now" takes: fee plus sales tax (it showed the fee without the tax). */}
+                    <div className="text-white/40 truncate" data-pending-fee-amount>{j.address} · {fmt(cansNotOutFee(settings).total)} fee{cansNotOutFee(settings).tax > 0 ? " incl. tax" : ""}</div>
                   </div>
                   <div className="flex gap-1.5 flex-shrink-0 flex-wrap">
                     <GBtn disabled={!canCharge || chargingPendingId === j.id} onClick={() => chargePendingFee(j)} className="!text-[10px] !py-1.5 !px-2.5" title={!canCharge ? "No card on file" : undefined}>
@@ -1260,7 +1351,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
           <div className="grid sm:grid-cols-2 gap-2">
             {group.customers.map(c => {
               const custJob = customerTrashJob(c.id);
-              const active = custJob && custJob.status !== "cancelled" && custJob.status !== "completed";
+              const active = !offSchedule(custJob);
               return (
                 <div key={c.id} className={"p-2.5 rounded-lg border text-xs flex items-start gap-2 " + (active ? "bg-black/30 border-white/10" : "bg-black/20 border-white/5 opacity-70")}>
                   <button onClick={() => custJob && openEditJob(custJob)} className="flex-1 min-w-0 text-left" title="Edit schedule">
@@ -1856,14 +1947,16 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
           <div onClick={(e) => e.stopPropagation()} className="w-full max-w-sm max-h-[90vh] overflow-y-auto bg-neutral-950 border border-red-900/40 rounded-2xl p-4 space-y-3">
             {(() => {
               const c = cf(editingJob.customerId);
-              const offSchedule = editingJob.status === "cancelled" || editingJob.status === "completed";
+              const offSched = offSchedule(editingJob);
               return <>
                 <div className="font-semibold text-sm flex items-center gap-2"><Trash2 size={14} className="text-red-400" />{c ? `${c.firstName} ${c.lastName}` : "Trash Can Job"}</div>
-                {offSchedule && <div className="text-[11px] text-white/50 bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5">Not on the schedule right now. Pick a date and save to put them back on.</div>}
+                {offSched && <div className="text-[11px] text-white/50 bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5">Not on the schedule right now. Pick a date and save to put them back on.</div>}
                 <div className="space-y-3">
                   <div>
                     <label className="text-xs text-white/60 mb-1 block">Service</label>
-                    <GSel value={editForm.recurringFreq} onChange={(e: any) => setEditForm(f => ({ ...f, recurringFreq: e.target.value }))} className="!text-xs">
+                    <GSel value={editForm.recurringFreq} onChange={(e: any) => setEditForm(f => ({ ...f, recurringFreq: e.target.value }))} className="!text-xs" data-edit-freq>
+                      {/* A repeat the menu has no choice for (e.g. every 3 weeks) is kept as is unless another is picked. */}
+                      {editForm.recurringFreq === "" && <option value="" className="bg-black">Custom repeat (kept as is)</option>}
                       {FREQ_OPTIONS.map(o => <option key={o.key} value={o.key} className="bg-black">{o.label}</option>)}
                     </GSel>
                   </div>
@@ -1955,11 +2048,11 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                   })()}
                 </div>
                 <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                  <GBtn onClick={saveEditJob} disabled={savingEdit} className="flex-1 !text-xs !justify-center">{savingEdit ? "Saving…" : offSchedule ? "Put Back on Schedule" : "Save Changes"}</GBtn>
+                  <GBtn onClick={saveEditJob} disabled={savingEdit} className="flex-1 !text-xs !justify-center">{savingEdit ? "Saving…" : offSched ? "Put Back on Schedule" : "Save Changes"}</GBtn>
                   <GBtn variant="ghost" onClick={() => setEditingJob(null)} className="flex-1 !text-xs !justify-center">Cancel</GBtn>
                 </div>
                 <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-white/10">
-                  {!offSchedule && <GBtn variant="ghost" onClick={() => takeOffSchedule(editingJob)} className="flex-1 !text-xs !justify-center"><X size={11} className="inline mr-1" />Take Off Schedule</GBtn>}
+                  {!offSched && <GBtn variant="ghost" onClick={() => takeOffSchedule(editingJob)} className="flex-1 !text-xs !justify-center"><X size={11} className="inline mr-1" />Take Off Schedule</GBtn>}
                   <GBtn variant="danger" onClick={() => deleteTrashCustomer(editingJob.customerId)} className="flex-1 !text-xs !justify-center"><Trash2 size={11} className="inline mr-1" />Delete</GBtn>
                 </div>
               </>;

@@ -22,6 +22,8 @@ import {
 } from "recharts";
 import { fmt, uid, today, localDateStr, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, compressImageFile, mediaSrc, dataUrlToBlob, uploadJobMedia } from "../../lib/utils";
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
+import { finishPatch, bookNextVisit } from "../../lib/finishVisit";
+import { chargeOnFinish } from "../../lib/autoCharge";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { twilioSend, sendEmail, emailShell, logOutboundSmsToInbox } from "../../lib/messaging";
 import { seedWeather } from "../../lib/weather";
@@ -574,7 +576,19 @@ export function CrewView({ jobs = [], setJobs, customers = [], employees = [], t
               // explicit confirmation naming the real percentage first.
               <button onClick={() => {
                 if (pct < 100 && !window.confirm(`Only ${pct}% of the checklist is checked off. Mark this job complete anyway?`)) return;
-                if (j.clockInAt) clockOut(j); updateJob(j.id, { status: "completed" }); toast("✅ Job complete!");
+                // BUG FIX (trash audit 2026-12-05) — this saved only the
+                // status: no finish time (so an old copy of the job could flip
+                // it back), no card charge and no next visit, unlike every
+                // other Finish. Now the same as the home page and crew app
+                // (lib/finishVisit.ts, lib/autoCharge.ts).
+                const patch = finishPatch(j);
+                updateJob(j.id, patch);
+                toast("✅ Job complete!");
+                // Both check first: no charge when the job is already paid, no
+                // second next visit when one is booked (this tab or server).
+                const done = { ...j, ...patch };
+                chargeOnFinish({ job: done, customer: customers.find((c: any) => c.id === j.customerId) || null, settings, saveJob: (id: string, p: any) => updateJob(id, p), toast });
+                bookNextVisit({ job: done, jobs, setJobs, toast, ownerId });
               }} className={"mt-3 w-full py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2 active:scale-95 transition " + (pct === 100 ? "bg-green-700 hover:bg-green-600 text-white" : "bg-green-950/50 border-2 border-green-700/50 text-green-300 hover:bg-green-900/40")}>
                 <CheckCircle size={16} />{pct === 100 ? "Mark Job Complete ✓" : "Mark Complete (" + pct + "% checked)"}
               </button>

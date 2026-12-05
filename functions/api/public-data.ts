@@ -14,6 +14,7 @@
 // USING(true)" hole RLS just closed. Each action's own comment explains
 // what bounds the query (an unguessable id, a verified session email, etc).
 import { recurrenceFor } from "../../src/lib/bulkImportCore";
+import { placeTrashSignup, usualCycleTag } from "../../src/lib/trashSignup";
 import { logSmsToInbox } from "./_lib/inboxLog";
 import { twilioAccountSid } from "./_lib/twilioAccount";
 import { getOwnerSecrets, resolveCallerOwnerId } from "./_lib/ownerSecrets";
@@ -499,13 +500,19 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       // (settings.trashCanHolidayDates — see SettingsModal.tsx/TrashCanPage.tsx).
       // Falls back to leaving the job unassigned (today's behavior — lands in
       // TrashCanPage's manual Planning stage) if anything here can't resolve.
-      let assignedJob = { ...job, owner_id: ownerId };
+      // BUG FIX (trash audit 2026-12-05) — see lib/trashSignup.ts: the day is
+      // now a Monday-to-Saturday route day that covers the new address's area
+      // (else the least busy one), counted from the visits still to come
+      // (not old rows left "in progress"), and a repeating customer's later
+      // visits fall in the same cycle week as everyone else's.
+      let assignedJob: any = { ...job, owner_id: ownerId };
       let assignedDayLabel = "";
       try {
         const [existingJobsRow, settingsRow] = await Promise.all([
-          // Only active jobs: counting completed past visits made the day
-          // with the longest history look "full".
-          sb(serviceRoleKey, `jobs?owner_id=eq.${encodeURIComponent(ownerId)}&serviceCategory=eq.trash_can&status=not.in.(cancelled,completed)&select=scheduledDate,dayAssignmentConfirmed`),
+          // Only open jobs: counting completed past visits made the day with
+          // the longest history look "full". Whole rows, so leftovers the
+          // crew started or finished can be told apart from real stops.
+          sb(serviceRoleKey, `jobs?owner_id=eq.${encodeURIComponent(ownerId)}&serviceCategory=eq.trash_can&status=not.in.(cancelled,completed)&select=*`),
           sb(serviceRoleKey, `app_settings?owner_id=eq.${encodeURIComponent(ownerId)}&select=data`),
         ]);
         const existingJobs: any[] = Array.isArray(existingJobsRow.data) ? existingJobsRow.data : [];
@@ -519,42 +526,27 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
         try { localToday = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
         catch { localToday = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
         const DOW_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-        const countByDow = [0, 0, 0, 0, 0, 0, 0];
-        existingJobs.forEach((j: any) => {
-          if (!j.scheduledDate || !j.dayAssignmentConfirmed) return;
-          const d = new Date(j.scheduledDate + "T12:00:00Z");
-          if (!isNaN(d.getTime())) countByDow[d.getUTCDay()]++;
+        // A weekly repeat follows the picked day too, or the next visits
+        // went back to the weekday the customer was added on.
+        // The public signup page sends a 30/90-day preset, which drifts off
+        // the route day; pin the repeat to the picked day (audit 2026-11-17).
+        const pinRepeat = !!(assignedJob.isRecurring && assignedJob.recurringFreq && (assignedJob.recurringMode === "preset" || assignedJob.recurringMode === "weekdays" || assignedJob.recurringMode === "weeks"));
+        // Only weekdays that already have a route going (never a brand-new
+        // day nobody services yet). The owner's very first trash can
+        // customer falls through to the unassigned/manual-planning path.
+        const place = placeTrashSignup({
+          rows: existingJobs, address: String(customer.address || job.address || ""), today: localToday, holidays: holidayDates,
+          repeatFor: pinRepeat ? (wd: number) => recurrenceFor(assignedJob.recurringFreq, wd) : null,
         });
-        // Only consider weekdays that already have at least one route going
-        // (never invent a brand-new day nobody services yet) — if this is
-        // the owner's very first trash-can customer, there's nothing to pick
-        // from, so it falls through to the unassigned/manual-planning path.
-        const activeDows = countByDow.map((n, i) => ({ dow: i, n })).filter(x => x.n > 0);
-        if (activeDows.length > 0) {
-          activeDows.sort((a, b) => a.n - b.n);
-          const targetDow = activeDows[0].dow;
-          const inSameWeek = (a: Date, b: Date) => {
-            const startOfWeek = (d: Date) => { const s = new Date(d); s.setUTCDate(s.getUTCDate() - s.getUTCDay()); s.setUTCHours(0, 0, 0, 0); return s.getTime(); };
-            return startOfWeek(a) === startOfWeek(b);
+        if (place) {
+          const repeat = pinRepeat ? recurrenceFor(assignedJob.recurringFreq, place.weekday) : {};
+          const tags = Array.isArray(assignedJob.tags) ? assignedJob.tags : [];
+          assignedJob = {
+            ...assignedJob, scheduledDate: place.scheduledDate, dayAssignmentConfirmed: true, ...repeat,
+            ...(place.usualCycle ? { tags: [...tags, usualCycleTag(place.usualCycle)] } : {}),
+            commLog: [...(Array.isArray(assignedJob.commLog) ? assignedJob.commLog : []), { id: crypto.randomUUID(), type: "note", date: localToday, note: `Signed up online; put on the ${DOW_NAMES[place.weekday]} route (${place.reason})${place.usualCycle ? `, later visits in the usual cycle week` : ""}` }],
           };
-          let candidate = new Date(localToday + "T12:00:00Z");
-          const daysUntil = (targetDow - candidate.getUTCDay() + 7) % 7;
-          candidate.setUTCDate(candidate.getUTCDate() + (daysUntil === 0 ? 7 : daysUntil)); // next occurrence, not today
-          // Holiday-week skip — try up to 4 weeks ahead in case of back-to-back holidays.
-          for (let guard = 0; guard < 4; guard++) {
-            const hitsHoliday = holidayDates.some(hd => { const hDate = new Date(hd + "T12:00:00Z"); return !isNaN(hDate.getTime()) && inSameWeek(candidate, hDate); });
-            if (!hitsHoliday) break;
-            candidate.setUTCDate(candidate.getUTCDate() + 7);
-          }
-          const isoDate = candidate.toISOString().slice(0, 10);
-          // A weekly repeat follows the picked day too, or the next visits
-          // went back to the weekday the customer was added on.
-          // The public signup page sends a 30/90-day preset, which drifts off
-          // the route day; pin the repeat to the picked day (audit 2026-11-17).
-          const repeat = assignedJob.isRecurring && assignedJob.recurringFreq && (assignedJob.recurringMode === "preset" || assignedJob.recurringMode === "weekdays" || assignedJob.recurringMode === "weeks")
-            ? recurrenceFor(assignedJob.recurringFreq, targetDow) : {};
-          assignedJob = { ...assignedJob, scheduledDate: isoDate, dayAssignmentConfirmed: true, ...repeat };
-          assignedDayLabel = DOW_NAMES[targetDow];
+          assignedDayLabel = DOW_NAMES[place.weekday];
         }
       } catch (e: any) {
         console.warn("[submit_trashcan_signup] auto-assign failed, falling back to unassigned:", e?.message);
@@ -589,7 +581,12 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
         }
       }
 
-      return json({ success: true, assignedDay: assignedDayLabel || null, scheduledDate: assignedJob.scheduledDate });
+      // `placed`: the repeat and tags the job was saved with, so the owner's
+      // Trash Cans page (which adds customers through here too) shows the job
+      // as saved and never saves an older copy over it.
+      const placed = assignedDayLabel ? Object.fromEntries(["scheduledDate", "dayAssignmentConfirmed", "isRecurring", "recurringMode", "recurringFreq", "recurringInterval", "recurringWeekdays", "tags"]
+        .filter(k => k in assignedJob).map(k => [k, assignedJob[k]])) : null;
+      return json({ success: true, assignedDay: assignedDayLabel || null, scheduledDate: assignedJob.scheduledDate, ...(placed ? { placed } : {}) });
     }
 
     // ── ReferralLanding.tsx (#/r/CODE) — referral codes are random,

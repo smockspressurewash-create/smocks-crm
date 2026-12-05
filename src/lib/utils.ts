@@ -1,5 +1,6 @@
 import { supabase } from "./supabase";
 import { recurringFreqs, USUAL_CYCLE_TAG, usualCycleDate, computeNextRecurringDate } from "./recurrence";
+import { resetVisitFields } from "./trashVisits";
 export { USUAL_CYCLE_TAG, usualCycleDate, computeNextRecurringDate };
 
 // ─── Configurable poll interval (EGRESS) ───────────────────────────────────────
@@ -1055,12 +1056,14 @@ export const stripLegacyJobFields = <T extends Record<string, any>>(job: T): T =
 // of the finished one, including its cans-not-out fee, so the owner saw the
 // same fee to collect again every week (or "already charged" forever). Use
 // this as the base of every next visit.
-const PER_VISIT_ONLY_FIELDS = ["inconvenienceFeeCharged", "inconvenienceFeeChargedAt", "inconvenienceFeePendingConfirmation"] as const;
-export const nextVisitBase = <T extends Record<string, any>>(job: T): T => {
-  const copy: any = stripLegacyJobFields(job);
-  PER_VISIT_ONLY_FIELDS.forEach(f => delete copy[f]);
-  return copy;
-};
+// BUG FIX (trash audit 2026-12-05) — it still copied the rest of the finished
+// visit: its one-time-move tag (usual-cycle:..., so the next visit's own
+// repeats counted from an old date), its "Card failed" / "Problem" tags, its
+// paid / invoiced / pipeline state and its crew members' calendar event ids
+// (the next visit pointed at the finished visit's events). Every per-visit
+// field is now dropped or reset (lib/trashVisits.ts resetVisitFields, the
+// same rule the scheduler uses when it books a missing next visit).
+export const nextVisitBase = <T extends Record<string, any>>(job: T): T => resetVisitFields(stripLegacyJobFields(job));
 
 // ─── reconcileCrewAfterAssign ───────────────────────────────────────────────
 // Four independent places compute a job's new crew array the same way:
