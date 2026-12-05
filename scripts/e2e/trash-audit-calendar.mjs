@@ -31,8 +31,12 @@ const jobs = [
   { id: "job-rolled", customerId: "cust-a", address: "1 Demo Ln, York, PA 17402", scheduledDate: "2027-03-04", scheduledTime: "09:40", status: "scheduled", googleEventId: "ev-rolled", ...Q },
   // Finished on Fri 11-20: its event is history and stays.
   { id: "job-done", customerId: "cust-a", address: "1 Demo Ln, York, PA 17402", scheduledDate: "2026-11-20", scheduledTime: "10:00", status: "completed", completedAt: "2026-11-20T15:30:00Z", googleEventId: "ev-done", ...Q },
+  // Cancelled visit of Thu 11-12 (customer away): its past event is history.
+  { id: "job-cancelled", customerId: "cust-a", address: "1 Demo Ln, York, PA 17402", scheduledDate: "2026-11-12", scheduledTime: "09:40", status: "cancelled", googleEventId: "ev-cancelled", ...Q },
 ];
-events = [ev("ev-rolled", "job-rolled", "2026-12-03T09:40:00"), ev("ev-done", "job-done", "2026-11-20T10:00:00")];
+events = [ev("ev-rolled", "job-rolled", "2026-12-03T09:40:00"), ev("ev-done", "job-done", "2026-11-20T10:00:00"), ev("ev-cancelled", "job-cancelled", "2026-11-12T09:40:00"),
+  // A past event whose job was deleted from the CRM (not in the tab, not on the server).
+  ev("ev-deleted-job", "job-gone", "2026-10-29T09:40:00")];
 
 const out = await cal.reconcileGoogleCalendar({ jobs, customers, employees: [], settings: { googleConnected: true }, minGapMs: 0 });
 const moved = updated.find(u => u.id === "ev-rolled");
@@ -40,6 +44,8 @@ check("G1", "a trash visit the scheduler moved from Thu 12-03 to Thu 2027-03-04:
   !!moved && new Date(moved.start).toISOString() === new Date("2027-03-04T09:40:00").toISOString(), { listed, updated, out });
 check("G2", "no second event is made for it, and nothing is deleted", created.length === 0 && deleted.length === 0, { created, deleted });
 check("G3", "the event of a visit finished on 11-20 is left as it is (history)", !updated.some(u => u.id === "ev-done") && !deleted.includes("ev-done"), { updated, deleted });
+check("G4", "past events of a cancelled visit (11-12) and of a job deleted from the CRM (10-29) are left as they are (history)",
+  !deleted.includes("ev-cancelled") && !deleted.includes("ev-deleted-job") && !updated.some(u => u.id === "ev-cancelled" || u.id === "ev-deleted-job"), { updated, deleted });
 
 if (OLD) console.log("\n(old code: the failing checks are the audit's findings)");
 done();

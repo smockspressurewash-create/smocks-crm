@@ -249,7 +249,8 @@ export async function reconcileGoogleCalendar(opts: { jobs: any[]; customers: an
     // screen moved a job whose event this tab never saw), the event stayed on
     // the old, past day and the new day had no event at all. Events back to
     // 120 days ago are checked too, so such an event is moved to the job's
-    // date. Past events of finished jobs are left alone (see below).
+    // date. Past events of finished, cancelled or deleted jobs are history
+    // and stay (see below).
     const timeMin = new Date(new Date(today + "T00:00:00").getTime() - 120 * 86400000).toISOString();
     const timeMax = new Date(Date.now() + 120 * 86400000).toISOString();
     const events = (await listGCalEventsRange(token, timeMin, timeMax)).filter(ev => ev.status !== "cancelled" && eventJobId(ev));
@@ -275,6 +276,9 @@ export async function reconcileGoogleCalendar(opts: { jobs: any[]; customers: an
       else if (j.status === "cancelled") drop = true;
       else if (j.status === "completed") drop = evDay > today; // finished early: clear the future slot
       else if (isRealEventId(j.googleEventId) && !own) drop = true; // an old or duplicate copy
+      // The look-back above is for events of jobs that moved: a past event of
+      // a deleted or cancelled job is history and is never removed.
+      if (drop && evDay < today && (!j || j.status === "cancelled")) continue;
       if (drop) {
         actions++;
         try {
