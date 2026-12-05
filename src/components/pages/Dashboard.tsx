@@ -934,7 +934,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     if (!j) return;
     const c: any = ownerActiveCustomer;
     const name = c ? `${c.firstName || ""} ${c.lastName || ""}`.trim() : "This customer";
-    const plan = skipVisitPlan(j);
+    const plan = skipVisitPlan(j, undefined, undefined, jobs);
     if (!window.confirm(plan.nextDate ? `Skip ${name}'s visit today? No text is sent, nothing is charged, and their next visit stays booked for ${plan.nextDate}.` : `Skip ${name}? It's a one-time job, so it comes off the schedule. No text is sent.`)) return;
     const r = await ownerUpdateJob(j.id, plan.patch);
     if (r?.error) return;

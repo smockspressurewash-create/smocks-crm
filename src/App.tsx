@@ -3555,9 +3555,12 @@ export function App() {
     if (stale.length === 0) { pastJobSweepRef.current = true; return; }
     pastJobSweepRef.current = true;
     const staleIds = new Set(stale.map(j => j.id));
-    setJobs(prev => prev.map(j => staleIds.has(j.id) ? { ...j, status: "completed" as const } : j));
+    // Done with a finish time (trash audit 2026-12-05): a completed job with
+    // no completedAt looked unfinished to reports and next-visit checks.
+    const doneAt = new Date().toISOString();
+    setJobs(prev => prev.map(j => staleIds.has(j.id) ? { ...j, status: "completed" as const, completedAt: (j as any).completedAt || doneAt } as any : j));
     stale.forEach(j => {
-      (supabase as any).from("jobs").update({ status: "completed" }).eq("id", j.id).eq("status", "in_progress").select("id")
+      (supabase as any).from("jobs").update({ status: "completed", completedAt: (j as any).completedAt || doneAt }).eq("id", j.id).eq("status", "in_progress").select("id")
         .then((r: any) => {
           if (r?.error) console.warn("[PastJobs] failed to persist for", j.id, r.error.message);
           else if (!r?.data || r.data.length === 0) console.warn("[PastJobs] update matched 0 rows for", j.id);

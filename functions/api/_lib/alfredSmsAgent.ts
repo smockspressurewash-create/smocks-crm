@@ -3259,7 +3259,11 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         } else if (row.kind === "skip") {
           const job = (await sbGet(ctx, `jobs?id=eq.${encodeURIComponent(row.job_id)}&select=*${ownerScope(ctx)}`))[0];
           if (!job) return { error: "That visit isn't on the schedule anymore." };
-          const plan = skipVisitPlan(job, row.proposed?.reason || "customer asked by text");
+          // The customer's other open visits: a leftover visit next to an
+          // already booked next one is cancelled, not moved onto it (trash
+          // audit 2026-12-05).
+          const others = job.customerId ? await sbGet(ctx, `jobs?customerId=eq.${encodeURIComponent(job.customerId)}&status=not.in.(cancelled,completed)&select=id,customerId,serviceCategory,status,completedAt,scheduledDate${ownerScope(ctx)}`) : [];
+          const plan = skipVisitPlan(job, row.proposed?.reason || "customer asked by text", undefined, others);
           const res = await sbWrite(ctx, `jobs?id=eq.${encodeURIComponent(row.job_id)}${ownerScope(ctx)}`, "PATCH", plan.patch);
           if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) return { error: "Couldn't skip the visit — " + (res.error || "it may have been deleted") };
           confirmMsg = plan.nextDate

@@ -2987,7 +2987,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             ) : (
               <button
                 disabled={chargingFee}
-                onClick={chargeCansFee}
+                onClick={async () => { setChargingFee(true); try { await cansNotOut({ job, customer, settings, toast, saveJob: (p: any) => onUpdateJob(p), canCharge: effPerms.can_process_payments }); } finally { setChargingFee(false); } }}
                 className="w-full flex items-center justify-center gap-1.5 py-1.5 text-xs text-red-300 hover:text-red-200 transition disabled:opacity-40"
               >
                 <AlertTriangle size={12} />{chargingFee ? "Charging…" : `Cans Not Out — Charge Inconvenience Fee`}

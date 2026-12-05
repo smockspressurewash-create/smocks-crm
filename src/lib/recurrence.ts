@@ -27,12 +27,18 @@ export const usualCycleDate = (job: any): string => {
   const d = t ? t.slice(USUAL_CYCLE_TAG.length) : "";
   return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : "";
 };
+// BUG FIX (trash audit 2026-12-05) — a visit moved EARLIER for one time only
+// (usual Thursday Dec 10, done Tuesday Dec 8) counted its next visit from
+// the moved date (Mar 9) instead of the usual one (Mar 11): the anchor was
+// only used when it was before the moved date. The usual date's own visit is
+// the one that was moved, so the next visit is the first repeat AFTER the
+// anchor that is also after `from`, whichever way the visit moved.
 export const computeNextRecurringDate = (job: { recurringMode?: string; recurringFreq?: string; recurringInterval?: number; recurringWeekdays?: number[]; scheduledDate?: string; tags?: any }, fromDateStr?: string): string => {
   const from = fromDateStr || job.scheduledDate || todayLocal();
   const anchor = usualCycleDate(job);
-  if (!anchor || anchor >= from) return nextRecurringDateRaw(job, from);
+  if (!anchor) return nextRecurringDateRaw(job, from);
   let d = anchor;
-  for (let i = 0; i < 400 && d <= from; i++) { const n = nextRecurringDateRaw(job, d); if (n <= d) return nextRecurringDateRaw(job, from); d = n; }
+  for (let i = 0; i < 400 && (i === 0 || d <= from); i++) { const n = nextRecurringDateRaw(job, d); if (n <= d) return nextRecurringDateRaw(job, from); d = n; }
   return d > from ? d : nextRecurringDateRaw(job, from);
 };
 const nextRecurringDateRaw = (job: { recurringMode?: string; recurringFreq?: string; recurringInterval?: number; recurringWeekdays?: number[]; scheduledDate?: string }, fromDateStr?: string): string => {

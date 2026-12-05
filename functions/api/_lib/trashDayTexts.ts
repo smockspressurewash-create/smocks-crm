@@ -19,60 +19,28 @@ import { twilioAccountSid } from "./twilioAccount";
 import { toE164 } from "./bulkTextSend";
 import { logSmsToInbox } from "./inboxLog";
 import { type SubrequestBudget, unlimitedBudget } from "./subrequestBudget";
+import { computeNextRecurringDate } from "../../../src/lib/recurrence";
+import { visitOpen, visitOnDay, visitStarted, visitAttended, visitCansNotOut, visitFinished, visitDay, liveTrashRows, firstRepeatOnOrAfter, nextVisitDate, buildNextVisit } from "../../../src/lib/trashVisits";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 type Twilio = { sid: string; token: string; from: string };
 
 export const DEFAULT_TRASH_DAY_MESSAGE = "Hi {first}! Just a reminder that your trash can cleaning with {company} is today. Please leave your cans out after pickup. Reply STOP to opt out.";
 
-const RECURRING_FREQ_DAYS: Record<string, number> = { weekly: 7, biweekly: 14, monthly: 30, quarterly: 90, biannual: 182, annual: 365 };
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
-// Same rules as src/lib/utils.ts computeNextRecurringDate (that file can't be
-// imported here: it pulls in the browser Supabase client).
-// A visit moved for one time only carries "usual-cycle:<original date>";
-// its repeats keep counting from that date (see src/lib/utils.ts).
-export const nextRepeatDate = (job: any, fromDateStr: string): string => {
-  const t = (Array.isArray(job?.tags) ? job.tags : []).find((x: any) => typeof x === "string" && x.startsWith("usual-cycle:"));
-  const anchor = t && /^\d{4}-\d{2}-\d{2}$/.test(t.slice(12)) ? t.slice(12) : "";
-  if (!anchor || anchor >= fromDateStr) return nextRepeatDateRaw(job, fromDateStr);
-  let d = anchor;
-  for (let i = 0; i < 400 && d <= fromDateStr; i++) { const n = nextRepeatDateRaw(job, d); if (n <= d) return nextRepeatDateRaw(job, fromDateStr); d = n; }
-  return d > fromDateStr ? d : nextRepeatDateRaw(job, fromDateStr);
-};
-const nextRepeatDateRaw = (job: any, fromDateStr: string): string => {
-  const from = new Date(fromDateStr + "T12:00:00Z");
-  const mode = job.recurringMode || "preset";
-  const add = (days: number) => { const d = new Date(from); d.setUTCDate(d.getUTCDate() + days); return ymd(d); };
-  const weekdays = Array.isArray(job.recurringWeekdays) ? job.recurringWeekdays : [];
-  if (mode === "weekdays" && weekdays.length > 0) {
-    const wanted = new Set(weekdays.map(Number));
-    for (let i = 1; i <= 14; i++) {
-      const d = new Date(from); d.setUTCDate(from.getUTCDate() + i);
-      if (wanted.has(d.getUTCDay())) return ymd(d);
-    }
-    return fromDateStr;
-  }
-  const n = Math.max(1, Number(job.recurringInterval) || 1);
-  if (mode === "days") return add(n);
-  if (mode === "weeks") return add(n * 7);
-  if (mode === "months") { const d = new Date(from); d.setUTCMonth(d.getUTCMonth() + n); return ymd(d); }
-  return add(RECURRING_FREQ_DAYS[job.recurringFreq] || 30);
-};
+// Repeat dates, and which rows are stops still to come: the same rules as the
+// app (src/lib/recurrence.ts, src/lib/trashVisits.ts). This used to be a
+// copy of the date math, and the copy kept a bug after the app's was fixed.
+export const nextRepeatDate = (job: any, fromDateStr: string): string => computeNextRecurringDate(job, fromDateStr);
 
-// True when this trash can job has a stop on `day` (YYYY-MM-DD).
+// True when this trash can job has a stop on `day` (YYYY-MM-DD): its own date
+// or one of its repeats. Cancelled, finished and unassigned jobs never do.
+// Which rows count at all (not one a crew started and never closed, not a
+// leftover next to a booked visit) is liveTrashRows' job, see runTrashDayTexts.
 export const trashStopOn = (job: any, day: string): boolean => {
-  if (!job || job.status === "cancelled" || job.status === "completed" || !job.scheduledDate) return false;
-  if (job.dayAssignmentConfirmed === false) return false;
-  let d = String(job.scheduledDate).slice(0, 10);
-  for (let i = 0; i < 400 && d <= day; i++) {
-    if (d === day) return true;
-    if (!job.isRecurring) return false;
-    const next = nextRepeatDate(job, d);
-    if (next <= d) return false;
-    d = next;
-  }
-  return false;
+  if (!visitOpen(job) || job.dayAssignmentConfirmed === false) return false;
+  return visitOnDay(job, day);
 };
 
 const localParts = (tz: string) => {
@@ -111,6 +79,17 @@ const PASSES: Pass[] = [
 // page, crew app and Google Calendar (which go by the row's own date) don't.
 // Once a day this moves each such row to its next visit on or after today,
 // keeping its time (the saved route order) and noting the move on the job.
+//
+// BUG FIX (trash audit 2026-12-05) — "missed" only looked at the status. A
+// stop that was finished (finish time saved) but whose status an old copy of
+// the job flipped back, or one the crew had arrived at, counted as missed and
+// was moved to its next date, so the visit that happened vanished from its
+// day and the customer's next visit could be booked a second time. A stop
+// marked "Cans not out" (still "scheduled") was moved too, carrying its fee,
+// so at the next visit the crew's "Cans not out" said "already sent". Only a
+// stop nobody went to (not started, finished or marked cans not out) moves
+// now, and never when the customer already has a visit coming (that would
+// book them twice).
 export async function rollForwardTrashStops(
   authHeaders: Record<string, string>,
   budgetMs = 8000,
@@ -119,12 +98,19 @@ export async function rollForwardTrashStops(
 ): Promise<{ moved: number; more: boolean }> {
   const deadline = Date.now() + budgetMs;
   const out = { moved: 0, more: false };
-  if (!budget.has(1)) { out.more = true; return out; }
+  if (!budget.has(2)) { out.more = true; return out; }
   // Only rows dated before tomorrow (UTC) can be in the past in a US time zone.
   const before = addDays(ymd(new Date()), 1);
   const res = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=eq.scheduled&isRecurring=is.true&scheduledDate=lt.${before}&select=*&order=scheduledDate.asc&limit=5000`, { headers: authHeaders }).catch(() => null);
-  const rows: any[] = res?.ok ? await res.json().catch(() => []) : [];
-  if (!Array.isArray(rows) || rows.length === 0) return out;
+  const all: any[] = res?.ok ? await res.json().catch(() => []) : [];
+  // Finished or started stops are not missed ones.
+  const rows = (Array.isArray(all) ? all : []).filter(j => j && !visitFinished(j) && !visitAttended(j));
+  if (rows.length === 0) return out;
+  // Every customer's open visits from yesterday (UTC) on, to never move a stop
+  // onto a customer who already has a visit coming. Can't read them: move nothing.
+  const openRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=in.(scheduled,in_progress)&scheduledDate=gte.${addDays(ymd(new Date()), -1)}&select=id,owner_id,customerId,scheduledDate,status,completedAt&limit=10000`, { headers: authHeaders }).catch(() => null);
+  const open: any[] | null = openRes?.ok ? await openRes.json().catch(() => null) : null;
+  if (!Array.isArray(open)) { out.more = true; return out; }
   const tzByOwner = new Map<string, string>();
   for (const j of rows) {
     if (!j?.owner_id || !j.scheduledDate || j.dayAssignmentConfirmed === false) continue;
@@ -137,29 +123,43 @@ export async function rollForwardTrashStops(
     }
     let today: string;
     try { today = localParts(tzByOwner.get(j.owner_id)!).day; } catch { today = localParts("America/New_York").day; }
-    const from = String(j.scheduledDate).slice(0, 10);
-    if (from >= today) continue;
-    let d = from;
-    for (let i = 0; i < 400 && d < today; i++) { const n = nextRepeatDate(j, d); if (n <= d) { d = ""; break; } d = n; }
+    const from = visitDay(j);
+    if (!from || from >= today) continue;
+    // The customer already has a visit today or later: this stop is a leftover.
+    if (open.some(o => o.id !== j.id && o.owner_id === j.owner_id && o.customerId === j.customerId && !o.completedAt && visitDay(o) >= today)) continue;
+    const d = firstRepeatOnOrAfter(j, today);
     if (!d || d < today) continue;
     if (!budget.has(1)) { out.more = true; break; }
     const note = { id: crypto.randomUUID(), type: "note", date: today, note: `Repeat visit moved from ${from} to ${d} (the ${from} visit wasn't marked done)` };
     const patch = { scheduledDate: d, commLog: [...(Array.isArray(j.commLog) ? j.commLog : []), note] };
-    // Only if nobody changed it meanwhile (same date, still scheduled).
-    const up = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?id=eq.${encodeURIComponent(j.id)}&scheduledDate=eq.${encodeURIComponent(from)}&status=eq.scheduled`, {
+    // Only if nobody changed it meanwhile (same date, still scheduled, not started or finished).
+    const up = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?id=eq.${encodeURIComponent(j.id)}&scheduledDate=eq.${encodeURIComponent(from)}&status=eq.scheduled&completedAt=is.null&arrivedAt=is.null`, {
       method: "PATCH", headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "return=representation" }, body: JSON.stringify(patch),
     }).catch(() => null);
     const changed = up?.ok ? await up.json().catch(() => []) : [];
-    if (Array.isArray(changed) && changed.length > 0) out.moved++;
+    if (Array.isArray(changed) && changed.length > 0) { out.moved++; open.push({ id: j.id, owner_id: j.owner_id, customerId: j.customerId, scheduledDate: d, status: "scheduled" }); }
   }
   return out;
 }
 
 // OWNER REPORT (2026-12-02): stops finished from the home page showed "Off
 // schedule" — the next quarterly visit never saved. For every repeating trash
-// can stop finished in the last 3 days whose customer has no open trash can
-// stop (and wasn't taken off the schedule or deleted), book its next visit (a copy of the finished row, next repeat date,
-// visit-only fields cleared). Runs with the scheduler; one per customer.
+// can customer whose latest visit is done (or was started and never closed)
+// and who has no visit coming, book the next visit: a copy of that visit on
+// its next repeat date, visit-only fields cleared (lib/trashVisits.ts). Runs
+// with the scheduler; one per customer.
+//
+// BUG FIX (trash audit 2026-12-05) — it only looked at visits with status
+// "completed" AND a finish time from the last 3 days. Finishes saved without
+// a finish time (Crew page, Jobs page swipe or bulk change, the app's
+// end-of-day sweep), finishes whose status was flipped back to "in progress",
+// and stops left "in progress" after "Cans not out" never got a next visit,
+// and those customers dropped off the schedule. Such a leftover also counted
+// as a visit still to come, and any cancelled trash job (even an old skipped
+// one) blocked the customer for good. It now goes by the visit's date (last
+// 21 days), counts finished and started-but-never-closed visits, and only a
+// cancellation after the latest visit means "taken off the schedule".
+export const NEXT_VISIT_LOOKBACK_DAYS = 21;
 export async function ensureNextTrashVisits(
   authHeaders: Record<string, string>,
   budgetMs = 8000,
@@ -168,52 +168,72 @@ export async function ensureNextTrashVisits(
 ): Promise<{ booked: number; more: boolean }> {
   const deadline = Date.now() + budgetMs;
   const out = { booked: 0, more: false };
-  if (!budget.has(4)) { out.more = true; return out; }
-  const since = new Date(Date.now() - 3 * 86400000).toISOString();
-  const doneRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=eq.completed&isRecurring=is.true&completedAt=gte.${encodeURIComponent(since)}&select=*&order=completedAt.desc&limit=2000`, { headers: authHeaders }).catch(() => null);
-  const done: any[] = doneRes?.ok ? await doneRes.json().catch(() => []) : [];
-  if (!Array.isArray(done) || done.length === 0) return out;
-  const openRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=in.(scheduled,in_progress)&select=customerId,owner_id&limit=10000`, { headers: authHeaders }).catch(() => null);
-  const open: any[] = openRes?.ok ? await openRes.json().catch(() => []) : [];
-  if (!Array.isArray(open)) return out;
-  const hasOpen = new Set(open.map(o => `${o.owner_id}|${o.customerId}`));
-  // Never re-book a customer taken off the schedule (a cancelled stop) or deleted.
-  // Only customers that still need a booking are looked up (shorter URLs, fewer rows).
-  const custIds = [...new Set(done.filter(j => j.customerId && !hasOpen.has(`${j.owner_id}|${j.customerId}`)).map(j => j.customerId))];
-  if (custIds.length === 0) return out;
-  const offRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=eq.cancelled&customerId=in.(${custIds.map(encodeURIComponent).join(",")})&select=customerId,owner_id&limit=5000`, { headers: authHeaders }).catch(() => null);
-  const off: any[] = offRes?.ok ? await offRes.json().catch(() => null) : null;
+  if (!budget.has(5)) { out.more = true; return out; }
+  const utcToday = ymd(new Date());
+  const since = addDays(utcToday, -NEXT_VISIT_LOOKBACK_DAYS);
+  // Recent visits that were finished or started (any status but cancelled).
+  const doneRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&isRecurring=is.true&status=in.(completed,in_progress,scheduled)&scheduledDate=gte.${since}&scheduledDate=lt.${addDays(utcToday, 1)}&select=*&order=scheduledDate.desc&limit=2000`, { headers: authHeaders }).catch(() => null);
+  const recent: any[] = doneRes?.ok ? await doneRes.json().catch(() => []) : [];
+  const done = (Array.isArray(recent) ? recent : []).filter(j => j?.customerId && j.owner_id && (visitFinished(j) || visitAttended(j)));
+  if (done.length === 0) return out;
+  const openRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=in.(scheduled,in_progress)&select=id,customerId,owner_id,scheduledDate,status,completedAt,arrivedAt,inconvenienceFeeCharged,inconvenienceFeePendingConfirmation&limit=10000`, { headers: authHeaders }).catch(() => null);
+  const open: any[] | null = openRes?.ok ? await openRes.json().catch(() => null) : null;
+  if (!Array.isArray(open)) return out; // can't check safely: do nothing
+  // Owners' local "today" (their time zone), read once per owner.
+  const todayOf = new Map<string, string>();
+  for (const owner of new Set(done.map(j => j.owner_id))) {
+    if (!budget.has(4)) { out.more = true; return out; }
+    const sRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/app_settings?owner_id=eq.${encodeURIComponent(owner)}&select=data&limit=1`, { headers: authHeaders }).catch(() => null);
+    const sRows = sRes?.ok ? await sRes.json().catch(() => []) : [];
+    const tz = (Array.isArray(sRows) && sRows[0]?.data?.timeZone) || "America/New_York";
+    try { todayOf.set(owner, localParts(tz).day); } catch { todayOf.set(owner, localParts("America/New_York").day); }
+  }
+  const keyOf = (j: any) => `${j.owner_id}|${j.customerId}`;
+  // A visit still to come: not finished, and either not started or dated today or later.
+  const coming = new Set(open.filter(o => {
+    const today = todayOf.get(o.owner_id) || utcToday;
+    return !visitFinished(o) && (!visitAttended(o) || visitDay(o) >= today);
+  }).map(keyOf));
+  // Each customer's latest visit that happened (finished, or started in the past).
+  const latest = new Map<string, any>();
+  for (const j of done) {
+    const today = todayOf.get(j.owner_id) || utcToday;
+    if (!visitFinished(j) && visitDay(j) >= today) continue; // started today: the crew may still finish it
+    const k = keyOf(j);
+    if (coming.has(k)) continue;
+    const cur = latest.get(k);
+    if (!cur || visitDay(j) > visitDay(cur)) latest.set(k, j);
+  }
+  if (latest.size === 0) return out;
+  const custIds = [...new Set([...latest.values()].map(j => j.customerId))];
+  const offRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs?serviceCategory=eq.trash_can&status=eq.cancelled&customerId=in.(${custIds.map(encodeURIComponent).join(",")})&select=customerId,owner_id,scheduledDate,cancelReason&limit=5000`, { headers: authHeaders }).catch(() => null);
+  const off: any[] | null = offRes?.ok ? await offRes.json().catch(() => null) : null;
   const custRes = await budget.fetch(`${SUPABASE_URL}/rest/v1/customers?id=in.(${custIds.map(encodeURIComponent).join(",")})&select=id,owner_id&limit=5000`, { headers: authHeaders }).catch(() => null);
-  const custs: any[] = custRes?.ok ? await custRes.json().catch(() => null) : null;
+  const custs: any[] | null = custRes?.ok ? await custRes.json().catch(() => null) : null;
   if (!Array.isArray(off) || !Array.isArray(custs)) return out; // can't check safely: do nothing
-  const stopped = new Set(off.map(o => `${o.owner_id}|${o.customerId}`));
   const exists = new Set(custs.map(c => `${c.owner_id}|${c.id}`));
-  const seen = new Set<string>();
-  outer: for (const j of done) {
-    const key = `${j.owner_id}|${j.customerId}`;
-    if (!j.customerId || !j.owner_id || hasOpen.has(key) || seen.has(key) || stopped.has(key) || !exists.has(key)) continue;
+  outer: for (const [key, j] of latest) {
+    if (!exists.has(key)) continue; // customer deleted
+    // Taken off the schedule: a visit cancelled after the latest one (or on
+    // its day by "Take off schedule"). A skipped leftover doesn't count.
+    const last = visitDay(j);
+    const stopped = off.some(o => `${o.owner_id}|${o.customerId}` === key && !/^Skipped/i.test(String(o.cancelReason || ""))
+      && (visitDay(o) > last || (visitDay(o) === last && /Removed from trash can schedule/i.test(String(o.cancelReason || "")))));
+    if (stopped) continue;
+    const today = todayOf.get(j.owner_id) || utcToday;
+    const nextDate = nextVisitDate(j, today);
+    if (!nextDate) continue;
     if (Date.now() > deadline || out.booked >= maxBooks || !budget.has(1)) { out.more = true; break; }
-    seen.add(key); // only the latest finished visit per customer
-    const nextDate = nextRepeatDate(j, String(j.scheduledDate || j.completedAt || "").slice(0, 10));
-    if (!nextDate || nextDate <= String(j.scheduledDate || "").slice(0, 10)) continue;
-    const row: any = { ...j };
-    for (const f of ["organizationId", "org_id", "inconvenienceFeeCharged", "inconvenienceFeeChargedAt", "inconvenienceFeePendingConfirmation", "created_at", "updated_at"]) delete row[f];
-    const reset = (list: any) => Array.isArray(list) ? list.map((c: any) => ({ ...c, done: false })) : list;
-    Object.assign(row, {
-      id: crypto.randomUUID(), status: "scheduled", scheduledDate: nextDate, completedAt: null, arrivedAt: null, clockInAt: null,
-      loggedHours: 0, googleEventId: null, signOff: null, photos: [], videos: [], paymentStatus: null, paymentType: null, amountCollected: null,
-      invoiceSentAt: null, pipelineStage: null, lunchStartAt: null, lunchMinutes: null, lunchExceeded: null,
-      checklist: reset(j.checklist), preChecklist: reset(j.preChecklist), duringChecklist: reset(j.duringChecklist), postChecklist: reset(j.postChecklist),
-      commLog: [{ id: crypto.randomUUID(), type: "note", date: nextDate, note: `Next visit booked automatically after the ${String(j.scheduledDate).slice(0, 10)} visit` }],
-      createdAt: new Date().toISOString(),
-    });
-    if ("crewGoogleEventIds" in row) row.crewGoogleEventIds = {};
+    const what = visitFinished(j) ? "visit" : visitStarted(j) ? "visit (started, never marked done)" : visitCansNotOut(j) ? "visit (cans not out)" : "visit";
+    const row: any = buildNextVisit(j, nextDate, crypto.randomUUID());
+    row.commLog = [{ id: crypto.randomUUID(), type: "note", date: today, note: `Next visit booked automatically after the ${last} ${what}` }];
+    row.createdAt = new Date().toISOString();
     let body = row;
     for (let i = 0; i < 8; i++) {
       // Out of requests mid-retry: nothing was saved, so the next run books it.
       if (!budget.has(1)) { out.more = true; break outer; }
       const ins = await budget.fetch(`${SUPABASE_URL}/rest/v1/jobs`, { method: "POST", headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "return=minimal" }, body: JSON.stringify(body) }).catch(() => null);
-      if (ins?.ok) { out.booked++; hasOpen.add(key); break; }
+      if (ins?.ok) { out.booked++; break; }
       const msg = ins ? await ins.text().catch(() => "") : "";
       const m = msg.match(/Could not find the '([^']+)' column/);
       if (!m || !(m[1] in body)) { console.warn("[ensureNextTrashVisits] insert failed:", ins?.status, msg.slice(0, 160)); break; }
@@ -294,12 +314,19 @@ export async function runTrashDayTexts(
     const company = settings.companyName || "us";
     let countedOwner = false;
     let twilio: Twilio | null | undefined;
+    // BUG FIX (trash audit 2026-12-05) — every open row counted, so a past
+    // stop the crew started (or finished, then flipped back) kept "repeating"
+    // and its customer got texts for a day no crew list had them on, and a
+    // leftover old row next to a skipped visit texted the skipped day. Only
+    // the real schedule (lib/trashVisits.ts liveTrashRows) gets texts, and
+    // never a stop the crew is already at.
+    const live = liveTrashRows(ownerJobs, now.day).filter(j => !visitStarted(j));
     for (const pass of PASSES) {
       if (!pass.on(settings) || now.hour < pass.fromHour || now.hour >= pass.toHour) continue;
       const target = addDays(now.day, pass.daysAhead);
       // A date the owner listed as a holiday has no cleanings.
       if (holidays.includes(target)) continue;
-      const stops = ownerJobs.filter(j => trashStopOn(j, target));
+      const stops = live.filter(j => trashStopOn(j, target));
       if (stops.length === 0) continue;
       const custIds = [...new Set(stops.map(j => j.customerId).filter(Boolean))];
       if (!countedOwner) { out.owners++; countedOwner = true; }

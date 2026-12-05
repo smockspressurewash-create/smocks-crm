@@ -293,7 +293,9 @@ const executeTool = async (ctx: Ctx, customer: any, name: string, input: Record<
         if (!job) return { error: input.visitDate ? `No visit on ${input.visitDate} — check get_my_appointment_status.` : "No upcoming visit on file to skip. Call hand_off_to_owner." };
         const reason = String(input.reason || "customer asked by text").slice(0, 120);
         if (perms.skip === "auto") {
-          const plan = skipVisitPlan(job, reason, today);
+          // The customer's other visits: a leftover visit next to an already booked
+          // next one is cancelled, not moved onto it (trash audit 2026-12-05).
+          const plan = skipVisitPlan(job, reason, today, visits);
           const w = await sbWrite(ctx, "PATCH", `jobs?id=eq.${encodeURIComponent(job.id)}${ownerScope(ctx)}`, plan.patch);
           if (!w.ok) {
             console.error("[AlfredCustomerAgent] skip failed:", w.error);

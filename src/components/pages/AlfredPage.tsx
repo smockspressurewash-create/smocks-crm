@@ -3732,7 +3732,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
               if (row.proposed.toTime) patch.scheduledTime = row.proposed.toTime;
             } else {
               if (!job) return { error: "That visit isn't on the schedule anymore." };
-              const plan = skipVisitPlan(job, row.proposed?.reason || "customer asked by text");
+              const plan = skipVisitPlan(job, row.proposed?.reason || "customer asked by text", undefined, jobs);
               patch = plan.patch; nextDate = plan.nextDate;
             }
             // SECURITY/SYNC FIX (audit finding) — same 0-row check needed here.
