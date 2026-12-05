@@ -1,4 +1,8 @@
-# Background scheduler. Cloudflare Pages has no built-in cron, so this pings
+# BACKUP background scheduler. The main one is Supabase pg_cron every 5
+# minutes (supabase/migrations/0113_scheduler_pg_cron.sql); GitHub only runs
+# this one a few times a day, whatever the cron line says. Overlapping runs
+# are safe (every text is claimed before it's sent).
+# Cloudflare Pages has no built-in cron, so this pings
 # the two endpoints that send scheduled texts:
 #   /api/check-reminders  Alfred reminders, bulk texts, birthday texts
 #   /api/run-automations  automations set to "send without asking me"

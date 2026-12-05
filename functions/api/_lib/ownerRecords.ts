@@ -8,6 +8,9 @@
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 type Headers = Record<string, string>;
+// Optional counted fetch for the cron (see subrequestBudget.ts).
+type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
+const plainFetch: FetchFn = (u, i) => fetch(u, i);
 
 export const OWNER_RECORDS_MISSING = "Alfred's records table isn't set up yet — run supabase/migrations/0103_owner_records.sql in the Supabase SQL Editor (project boaqaihymgmrhnjtiqrs), then try again.";
 
@@ -23,21 +26,21 @@ export async function recList(authHeaders: Headers, ownerId: string, kind: strin
   }
 }
 
-export async function recGet(authHeaders: Headers, ownerId: string, kind: string, id: string): Promise<any | null> {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/owner_records?owner_id=eq.${encodeURIComponent(ownerId)}&kind=eq.${encodeURIComponent(kind)}&id=eq.${encodeURIComponent(id)}&deleted_at=is.null&select=id,data,updated_at&limit=1`, { headers: authHeaders }).catch(() => null);
+export async function recGet(authHeaders: Headers, ownerId: string, kind: string, id: string, fetchFn: FetchFn = plainFetch): Promise<any | null> {
+  const res = await fetchFn(`${SUPABASE_URL}/rest/v1/owner_records?owner_id=eq.${encodeURIComponent(ownerId)}&kind=eq.${encodeURIComponent(kind)}&id=eq.${encodeURIComponent(id)}&deleted_at=is.null&select=id,data,updated_at&limit=1`, { headers: authHeaders }).catch(() => null);
   const rows = res ? await res.json().catch(() => []) : [];
   return Array.isArray(rows) && rows[0] ? { ...(rows[0].data || {}), id: rows[0].id, _updatedAt: rows[0].updated_at } : null;
 }
 
 // Upserts one record. `data` must not contain the _-prefixed bookkeeping
 // fields recList adds; they're stripped here to be safe.
-export async function recPut(authHeaders: Headers, ownerId: string, kind: string, data: Record<string, any>, deleted = false): Promise<{ ok: boolean; error?: string }> {
+export async function recPut(authHeaders: Headers, ownerId: string, kind: string, data: Record<string, any>, deleted = false, fetchFn: FetchFn = plainFetch): Promise<{ ok: boolean; error?: string }> {
   const clean: Record<string, any> = {};
   for (const [k, v] of Object.entries(data)) if (!k.startsWith("_")) clean[k] = v;
   const id = String(clean.id || crypto.randomUUID());
   clean.id = id;
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/owner_records?on_conflict=owner_id,kind,id`, {
+    const res = await fetchFn(`${SUPABASE_URL}/rest/v1/owner_records?on_conflict=owner_id,kind,id`, {
       method: "POST",
       headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=representation" },
       body: JSON.stringify([{ owner_id: ownerId, kind, id, data: clean, deleted_at: deleted ? new Date().toISOString() : null }]),
@@ -51,8 +54,8 @@ export async function recPut(authHeaders: Headers, ownerId: string, kind: string
 }
 
 // Every owner's live records of one kind — for the cron jobs (birthday offers).
-export async function recListAllOwners(authHeaders: Headers, kind: string): Promise<{ ownerId: string; data: any }[]> {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/owner_records?kind=eq.${encodeURIComponent(kind)}&deleted_at=is.null&select=owner_id,id,data&limit=1000`, { headers: authHeaders }).catch(() => null);
+export async function recListAllOwners(authHeaders: Headers, kind: string, fetchFn: FetchFn = plainFetch): Promise<{ ownerId: string; data: any }[]> {
+  const res = await fetchFn(`${SUPABASE_URL}/rest/v1/owner_records?kind=eq.${encodeURIComponent(kind)}&deleted_at=is.null&select=owner_id,id,data&limit=1000`, { headers: authHeaders }).catch(() => null);
   const rows = res ? await res.json().catch(() => []) : [];
   return Array.isArray(rows) ? rows.map((r: any) => ({ ownerId: r.owner_id, data: { ...(r.data || {}), id: r.id } })) : [];
 }

@@ -13,12 +13,13 @@
 // the Account SID as the URL path segment). The lookup is cached per key, so
 // it costs one extra request per worker, not one per text.
 const acCache = new Map<string, string>();
-export async function twilioAccountSid(sid: string, token: string): Promise<string> {
+// `fetchFn` lets a caller count the request against its budget (see subrequestBudget.ts).
+export async function twilioAccountSid(sid: string, token: string, fetchFn: (url: string, init?: RequestInit) => Promise<Response> = (u, i) => fetch(u, i)): Promise<string> {
   if (!sid || /^AC/i.test(sid)) return sid;
   const hit = acCache.get(sid);
   if (hit) return hit;
   try {
-    const r = await fetch("https://api.twilio.com/2010-04-01/Accounts.json?PageSize=1", { headers: { Authorization: "Basic " + btoa(`${sid}:${token}`) } });
+    const r = await fetchFn("https://api.twilio.com/2010-04-01/Accounts.json?PageSize=1", { headers: { Authorization: "Basic " + btoa(`${sid}:${token}`) } });
     const d: any = await r.json().catch(() => null);
     const ac = d?.accounts?.[0]?.sid;
     if (typeof ac === "string" && /^AC/i.test(ac)) { acCache.set(sid, ac); return ac; }

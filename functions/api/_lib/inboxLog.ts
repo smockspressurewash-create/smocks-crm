@@ -12,11 +12,13 @@ const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 export async function logSmsToInbox(
   serviceRoleKey: string,
   opts: { ownerId: string | null; phone: string; name: string; customerId?: string | null; body: string; dir?: "out" | "in"; via?: string; unread?: boolean },
+  // Optional counted fetch (see subrequestBudget.ts).
+  fetchFn: (url: string, init?: RequestInit) => Promise<Response> = (u, i) => fetch(u, i),
 ): Promise<void> {
   const message: Record<string, any> = { id: crypto.randomUUID(), dir: opts.dir || "out", body: opts.body, ts: Date.now(), status: "sent" };
   if (opts.via) message.via = opts.via;
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/rpc/find_or_create_inbox_thread`, {
+    await fetchFn(`${SUPABASE_URL}/rest/v1/rpc/find_or_create_inbox_thread`, {
       method: "POST",
       headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({

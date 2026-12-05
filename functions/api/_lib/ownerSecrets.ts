@@ -18,9 +18,9 @@ export type OwnerSecrets = {
   modelKeys?: Record<string, string>;
 };
 
-export const getOwnerSecrets = async (ownerId: string, serviceRoleKey: string): Promise<OwnerSecrets | null> => {
+export const getOwnerSecrets = async (ownerId: string, serviceRoleKey: string, fetchFn: (url: string, init?: RequestInit) => Promise<Response> = (u, i) => fetch(u, i)): Promise<OwnerSecrets | null> => {
   if (!ownerId || !serviceRoleKey) return null;
-  const res = await fetch(
+  const res = await fetchFn(
     `${SUPABASE_URL}/rest/v1/owner_secrets?owner_id=eq.${encodeURIComponent(ownerId)}&select=twilio_account_sid,twilio_auth_token,twilio_from_number,twilio_messaging_service_sid,google_refresh_token,model_keys`,
     { headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` } }
   );
