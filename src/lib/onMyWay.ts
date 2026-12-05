@@ -12,7 +12,7 @@
 // the next job's activity log), and only when "Automatic On My Way Texts" is
 // on in Settings (on by default).
 import type { Job } from "../types";
-import { localDateStr, fetchDriveDistance, haversineMiles } from "./utils";
+import { localDateStr, fetchDriveDistance, haversineMiles, orderDayStops, timeToMinutes } from "./utils";
 import { twilioSend, logOutboundSmsToInbox } from "./messaging";
 
 export const otwAutoKey = (job: any, day = localDateStr()) => `crm.otwAuto.${job?.id}@${day}`;
@@ -28,13 +28,17 @@ export const autoOtwSentToday = (job: any): boolean => {
 export const confirmSecondOtw = (job: any, name?: string): boolean =>
   !autoOtwSentToday(job) || window.confirm(`${name || "This customer"} already got an automatic "on my way" text today. Send another?`);
 
-// The next open stop today after `finished`, in route order (by time).
+// The next open stop today after `finished`, in the day's route order
+// (lib/utils.ts orderDayStops: times compared as times — "9:30" before
+// "10:00" — and a stop with no time placed by its map location).
 export const pickNextStop = (finished: any, candidates: any[]): any | null => {
   const day = localDateStr();
-  return [...candidates]
-    .filter(j => j && j.id !== finished?.id && j.scheduledDate === day && j.status !== "completed" && j.status !== "cancelled"
-      && !(j.scheduledTime && finished?.scheduledTime && j.scheduledTime < finished.scheduledTime))
-    .sort((a, b) => (a.scheduledTime || "99").localeCompare(b.scheduledTime || "99"))[0] || null;
+  const open = candidates.filter(j => j && j.id !== finished?.id && j.scheduledDate === day && j.status !== "completed" && j.status !== "cancelled");
+  if (open.length === 0) return null;
+  const placed = finished && (timeToMinutes(finished.scheduledTime) != null || (typeof finished.lat === "number" && typeof finished.lng === "number"));
+  if (!placed) return orderDayStops(open)[0] || null;
+  const route = orderDayStops([...open, finished]);
+  return route.slice(route.findIndex(j => j.id === finished.id) + 1)[0] || null;
 };
 
 const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>

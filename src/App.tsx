@@ -22,6 +22,10 @@ import { supabase, clearLocalAuthSession, isPublicCustomerHash } from "./lib/sup
 import { IS_PREVIEW, LIVE_COCKPIT_URL } from "./lib/preview";
 import { saveCustomersTolerant } from "./lib/customerImport";
 import { fetchAllRows, deleteByIds } from "./lib/dbBulk";
+import { keepLocalJob, noteJobEdit } from "./lib/jobSync";
+import { isFinishedButOpen, repairFinishedStop } from "./lib/stopRepair";
+import { useRoutePlacement } from "./hooks/useRoutePlacement";
+import { useJobOutbox } from "./hooks/useJobOutbox";
 import { rememberJobEvents, removeJobsFromGoogle, ensureJobsOnGoogle, reconcileGoogleCalendar } from "./lib/calendarSync";
 import { getPlanLimits, hasPlanFeature, FEATURE_MIN_TIER_LABEL, PLAN_TIER_LABEL, type PlatformSubscription } from "./lib/planLimits";
 import { GBtn } from "./components/ui/GBtn";
@@ -106,7 +110,7 @@ import {
 } from "./lib/seed";
 import { seedWeather } from "./lib/weather";
 import { fetchRealWeather, deriveWeatherLocation } from "./lib/weather";
-import { fmt, uid, today, daysSince, daysFromNow, consumeOAuthIntent, getLastOwnerSessionFlag, setLastOwnerSessionFlag, getLastOwnerId, setLastOwnerId, buildChecklistFromServices, jobLinesFromEstimate, withTimeout, normalizeJobRow, totalJobPhotoCount, notifyDesktop, stripLegacyJobFields, getPollIntervalMs, purgeOldJobMedia, computeGoalProgress, localDateKey, US_STATE_BASE_TAX_RATES, consumeOAuthReturnPage } from "./lib/utils";
+import { fmt, uid, today, daysSince, daysFromNow, routeOrder, consumeOAuthIntent, getLastOwnerSessionFlag, setLastOwnerSessionFlag, getLastOwnerId, setLastOwnerId, buildChecklistFromServices, jobLinesFromEstimate, withTimeout, normalizeJobRow, totalJobPhotoCount, notifyDesktop, stripLegacyJobFields, getPollIntervalMs, purgeOldJobMedia, computeGoalProgress, localDateKey, US_STATE_BASE_TAX_RATES, consumeOAuthReturnPage } from "./lib/utils";
 import { sendPushNotification } from "./lib/push";
 import { sendEmail, sendOwnerGmailOnly, emailShell, emailButton, buildTomorrowJobsEmailHtml, buildWeeklyScheduleEmailHtml, buildDailyBriefingEmailHtml, buildWeeklyOwnerDigestEmailHtml, setOptedOutPhones, setTestModeContacts, setCurrentOwnerIdForSms, twilioSend, logOutboundSmsToInbox } from "./lib/messaging";
 import { exchangeSocialOAuthCode, type SocialPlatform } from "./lib/socialOAuth";
@@ -1691,6 +1695,25 @@ export function App() {
   // Mirrors the settingsRef pattern above for the same reason.
   const jobsRef = useRef(jobs);
   useEffect(() => { jobsRef.current = jobs; }, [jobs]);
+  // Any change to a job row that didn't come from a refresh is this
+  // device's own edit (lib/jobSync.ts), so a refresh that left before it
+  // can't put the old copy back.
+  useEffect(() => {
+    const seen = jobsSeenRef.current;
+    const next = new Map<string, any>();
+    for (const j of jobs as any[]) {
+      next.set(j.id, j);
+      const before = seen.get(j.id);
+      if (before && before !== j && !jobsFromServerRef.current.has(j)) noteJobEdit(j.id);
+    }
+    jobsSeenRef.current = next;
+  }, [jobs]);
+  // Trash stops added to a route day with no time slot in where they add the
+  // least driving (hooks/useRoutePlacement.ts). Owner devices only.
+  useRoutePlacement({ jobs: jobs as any[], setJobs: setJobs as any, settings, enabled: hasCrmSession && !empSession && !!crmUserId });
+  // Job changes saved without signal are sent once the phone is back
+  // (lib/jobOutbox.ts — finished stops "un-marking", 2026-12-05).
+  useJobOutbox({ setJobs: setJobs as any, toast, enabled: hasCrmSession || !!empSession });
   const estimatesRef = useRef(estimates);
   useEffect(() => { estimatesRef.current = estimates; }, [estimates]);
   const goalsListRef = useRef(goalsList);
@@ -3298,8 +3321,25 @@ export function App() {
   // old value back to the database. A row changed on this device since the
   // last poll now keeps this device's copy for 15 seconds, long enough for
   // the save to land; after that the server's copy is used again.
-  const jobsMergeRef = useRef<{ last: Map<string, any>; hold: Map<string, number> }>({ last: new Map(), hold: new Map() });
   const customersMergeRef = useRef<{ last: Map<string, any>; hold: Map<string, number> }>({ last: new Map(), hold: new Map() });
+  // Jobs (owner report 2026-12-05, finished stops "un-marking"): the
+  // 15-second hold above wasn't enough on a weak signal — a refresh that
+  // left before a stop was finished could land after the hold ran out and
+  // put the old copy back. Jobs now use lib/jobSync.ts: a refresh only
+  // replaces a job this device hasn't changed since the refresh left, and
+  // a refresh older than one already applied is dropped. Rows that came
+  // from the server are remembered (jobsFromServerRef) so any other change
+  // to a row counts as this device's edit (effect below).
+  // Refreshes are numbered in the order they leave (a counter, not the
+  // clock, so a phone clock set back can't make every refresh look old).
+  const jobsFetchSeqRef = useRef(0);
+  const jobsFetchAppliedSeqRef = useRef(0);
+  const jobsFromServerRef = useRef<WeakSet<object>>(new WeakSet());
+  const jobsSeenRef = useRef<Map<string, any>>(new Map());
+  // The newest copy of each job a refresh brought back, so the 30s save can
+  // tell "this device changed it" from "a refresh changed it".
+  const jobsLastFetchedRef = useRef<Map<string, any>>(new Map());
+  const repairedStopsRef = useRef<Set<string>>(new Set());
   const keepLocalEdit = (m: { last: Map<string, any>; hold: Map<string, number> }, row: any) => {
     const seen = m.last.get(row.id);
     if (seen && seen !== row) m.hold.set(row.id, Date.now() + 15000);
@@ -3311,6 +3351,8 @@ export function App() {
   // Fetch jobs + customers from Supabase and merge into local state
   const refetchData = async () => {
     setIsSyncing(true);
+    const fetchStartedAt = Date.now();
+    const fetchSeq = ++jobsFetchSeqRef.current;
     try {
       // BUG FIX — "delete an invoice on one device, it reappears on another."
       // The prune-on-fetch logic below only drops a local row once THIS TAB's
@@ -3363,24 +3405,38 @@ export function App() {
         syncFailureStreakRef.current = 0;
         setSupabaseDegraded(false);
       }
-      if (Array.isArray(sbJobs)) {
+      // A refresh that left before one already shown is older than what's
+      // on screen — its jobs are dropped (see jobsFetchSeqRef).
+      if (Array.isArray(sbJobs) && fetchSeq > jobsFetchAppliedSeqRef.current) {
+        jobsFetchAppliedSeqRef.current = fetchSeq;
         const normedJobs = filterRecentlyDeleted("jobs", sbJobs.map(normalizeJobRow));
         // See syncedJobIdsRef's comment above — every id the server
         // actually returns is confirmed to exist there right now.
         normedJobs.forEach((j: any) => syncedJobIdsRef.current.add(j.id));
+        const sbMap = new Map<string, any>(normedJobs.map((j: any) => [j.id, j]));
+        jobsLastFetchedRef.current = sbMap;
+        const fromServer = jobsFromServerRef.current;
         setJobs(prev => {
-          const sbMap = new Map(normedJobs.map((j: any) => [j.id, j]));
           // BUG FIX — see syncedJobIdsRef's comment: prune any row this tab
           // previously confirmed synced that's now missing from THIS fresh
           // fetch, instead of keeping every row forever once seen once.
           const pruned = prev.filter(j => sbMap.has(j.id) || (!syncedJobIdsRef.current.has(j.id) && isRecentRow(j)));
-          const merged = pruned.map(j => !sbMap.has(j.id) ? j : keepLocalEdit(jobsMergeRef.current, j) ? j : { ...j, ...sbMap.get(j.id) });
+          const take = (row: any) => { fromServer.add(row); return row; };
+          const merged = pruned.map(j => !sbMap.has(j.id) ? j : keepLocalJob(j.id, fetchStartedAt) ? j : take({ ...j, ...sbMap.get(j.id) }));
           const existingIds = new Set(pruned.map(j => j.id));
-          const added = normedJobs.filter((j: any) => !existingIds.has(j.id));
-          const out = [...merged, ...added];
-          jobsMergeRef.current.last = new Map(out.map((j: any) => [j.id, j]));
-          return out;
+          const added = normedJobs.filter((j: any) => !existingIds.has(j.id)).map(take);
+          return [...merged, ...added];
         });
+        // Stops the server has with a finish time but not marked done
+        // (owner report 2026-12-05) are marked done here and get their next
+        // visit — once per stop per session, owner devices only.
+        if (hasCrmSession && !empSession) {
+          for (const j of normedJobs.filter(isFinishedButOpen)) {
+            if (repairedStopsRef.current.has(j.id)) continue;
+            repairedStopsRef.current.add(j.id);
+            repairFinishedStop(j, jobsRef.current, setJobs as any).catch(() => {});
+          }
+        }
       }
       if (Array.isArray(sbCustomers)) {
         // See syncedCustomerIdsRef's comment above — every id the server
@@ -3492,13 +3548,16 @@ export function App() {
   useEffect(() => {
     if (pastJobSweepRef.current || jobs.length === 0) return;
     const todayStr = today();
-    const stale = jobs.filter(j => j.status === "in_progress" && !j.clockInAt && j.scheduledDate && j.scheduledDate < todayStr);
+    // Trash can stops are left to the home page's "started but never marked
+    // done" prompt (Dashboard), which books their next visit; marking them
+    // done here silently left them with no finish time and no next visit.
+    const stale = jobs.filter(j => j.status === "in_progress" && !j.clockInAt && j.scheduledDate && j.scheduledDate < todayStr && (j as any).serviceCategory !== "trash_can");
     if (stale.length === 0) { pastJobSweepRef.current = true; return; }
     pastJobSweepRef.current = true;
     const staleIds = new Set(stale.map(j => j.id));
     setJobs(prev => prev.map(j => staleIds.has(j.id) ? { ...j, status: "completed" as const } : j));
     stale.forEach(j => {
-      (supabase as any).from("jobs").update({ status: "completed" }).eq("id", j.id).select("id")
+      (supabase as any).from("jobs").update({ status: "completed" }).eq("id", j.id).eq("status", "in_progress").select("id")
         .then((r: any) => {
           if (r?.error) console.warn("[PastJobs] failed to persist for", j.id, r.error.message);
           else if (!r?.data || r.data.length === 0) console.warn("[PastJobs] update matched 0 rows for", j.id);
@@ -3593,7 +3652,17 @@ export function App() {
         const base = jobsAutosaveBaseRef.current || new Map<string, any>();
         jobsAutosaveBaseRef.current = new Map(jobs.map((j: any) => [j.id, j]));
         const same = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-        const skipFields = new Set<string>([...EMPLOYEE_OWNED_FIELDS, "id", "owner_id"]);
+        // BUG FIX (owner report 2026-12-05, finished stops un-marking) — this
+        // save guessed "changed on this device" by comparing with the last
+        // cycle, so an old copy a slow refresh put on screen looked like an
+        // edit and was written back (a finished stop's completedAt went back
+        // to empty; old days and times could too). Finish, arrival, day,
+        // time, location and status are only ever saved by the screens that
+        // change them, never by this background save, and a value that
+        // matches what a refresh brought back is never treated as an edit.
+        const ROUTE_AND_STATUS_FIELDS = ["completedAt", "cancelledAt", "scheduledDate", "scheduledTime", "dayAssignmentConfirmed", "recurringWeekdays", "lat", "lng", "tags"];
+        const skipFields = new Set<string>([...EMPLOYEE_OWNED_FIELDS, ...ROUTE_AND_STATUS_FIELDS, "id", "owner_id"]);
+        const fetched = jobsLastFetchedRef.current;
         // Existing jobs: send only fields changed here since last cycle that
         // the server doesn't already have. A job this tab never touched is
         // never written, however old its copy is.
@@ -3604,8 +3673,10 @@ export function App() {
           if (!server || !prev || prev === j) continue;
           const local: any = stripLegacyJobFields(j);
           const patch: any = {};
+          const seenOnServer = fetched.get(j.id);
           for (const k of Object.keys(local)) {
             if (skipFields.has(k) || !(k in server)) continue;
+            if (seenOnServer && same(local[k], seenOnServer[k])) continue;
             if (!same(local[k], prev[k]) && !same(local[k], server[k])) patch[k] = local[k];
           }
           if (Object.keys(patch).length === 0) continue;
@@ -4582,9 +4653,8 @@ export function App() {
       for (const [empId, empJobs] of byEmployee) {
         const emp = employees.find(e => e.id === empId);
         if (!emp?.email) continue;
-        const jobsList = empJobs
-          .sort((a, b) => (a.scheduledDate + (a.scheduledTime || "")).localeCompare(b.scheduledDate + (b.scheduledTime || "")))
-          .map(j => {
+        const jobsList = routeOrder(empJobs as any[])
+          .map((j: any) => {
             const cust = customers.find(x => x.id === j.customerId);
             const crewNames = (j.crew || [])
               .map((c: any) => (typeof c === "string" ? c : c?.id))

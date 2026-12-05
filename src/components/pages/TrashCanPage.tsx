@@ -7,7 +7,7 @@
 // (see lib/utils.ts's buildOptimizedRoute), and the public signup link.
 import React, { useState, useEffect } from "react";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
-import { orderDayStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG, trashDayPatch, trashWeekday } from "../../lib/utils";
+import { orderDayStops, timeToMinutes, sameSpotStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG, trashDayPatch, trashWeekday } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
 import { DEFAULT_CANS_NOT_OUT_TEXT, cansNotOutFee } from "../../lib/cansNotOut";
 import { customerMatchesSearch } from "../../lib/customerSearch";
@@ -34,6 +34,7 @@ import { AddPhoneInline, saveCustomerPhone } from "../ui/AddPhoneInline";
 import { showSendReport, okResult, failResult, skipResult, type SendResult } from "../../lib/sendReport";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { skipVisitPlan } from "../../lib/skipVisit";
+import { noteJobWriteStart, noteJobWriteEnd } from "../../lib/jobSync";
 
 const FREQ_OPTIONS = [
   { key: "one_time", label: "One-time" },
@@ -201,7 +202,11 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     let failedCount = 0;
     for (const [jobId, date] of touched) {
       const j = trashJobs.find(x => x.id === jobId);
-      const patch = { scheduledDate: date, dayAssignmentConfirmed: true, ...repeatDayPatch(j, date) };
+      // A stop put on another day loses its old day's time, so it's fitted
+      // into the new day's saved order by map (hooks/useRoutePlacement.ts)
+      // instead of landing between stops by a time that meant nothing there.
+      const movedDay = !!j && !!j.scheduledDate && j.scheduledDate !== date && !!j.scheduledTime;
+      const patch = { scheduledDate: date, dayAssignmentConfirmed: true, ...repeatDayPatch(j, date), ...(movedDay ? { scheduledTime: "" } : {}) };
       setJobs?.((prev: any[]) => prev.map(j => j.id === jobId ? { ...j, ...patch } : j));
       const r = await (supabase as any).from("jobs").update(patch).eq("id", jobId).select("id");
       if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) {
@@ -241,7 +246,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // time order, never by distance. Now: the job's location, else the
   // customer's, else the address is looked up once and saved on the
   // customer for next time.
-  const coordsForJobs = async (list: Job[]): Promise<{ coords: Record<string, { lat: number; lng: number }>; missing: number; error?: string; far?: string[] }> => {
+  const coordsForJobs = async (list: Job[]): Promise<{ coords: Record<string, { lat: number; lng: number }>; missing: number; error?: string; far?: string[]; same?: string[] }> => {
     const coords: Record<string, { lat: number; lng: number }> = {};
     // OWNER REPORT ("the route is so off"): an address with no town/state
     // could be placed in another state by the map lookup, and that spot was
@@ -305,7 +310,11 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
         }
       }
     }
-    return { coords, missing: list.length - Object.keys(coords).length, error, far };
+    // Different addresses on the exact same map spot (lib/utils.ts
+    // sameSpotStops): named on the route so the addresses can be checked.
+    const sameIds = new Set(sameSpotStops((list as any[]).filter(j => coords[j.id]).map(j => ({ id: j.id, ...coords[j.id], address: addrOf(j) }))));
+    const same = (list as any[]).filter(j => sameIds.has(j.id)).map(j => { const c = cf(j.customerId); return c ? `${c.firstName} ${c.lastName}` : (j.address || "a stop"); });
+    return { coords, missing: list.length - Object.keys(coords).length, error, far, same };
   };
   const hhmmToMin = (t?: string) => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ""); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
   const minToHhmm = (n: number) => `${String(Math.floor(n / 60) % 24).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
@@ -379,6 +388,20 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   // days (e.g. March) can now be optimized too, and the route says it isn't
   // saved until "Save this order" is tapped.
   const [routeSaved, setRouteSaved] = useState(true);
+  // Saves the order on screen as each stop's time (this day and every
+  // repeat). Returns how many stops saved.
+  const saveRouteOrder = async (entries: any[], startMin: number): Promise<{ saved: number; total: number }> => {
+    const stops = entries.filter((e: any) => e.kind === "job");
+    let saved = 0;
+    for (const e of stops) {
+      const t = minToHhmm(startMin + (e.startMinutes || 0));
+      const j = trashJobs.find(x => x.id === e.jobId);
+      if (!j || j.scheduledTime === t) { saved++; continue; }
+      if (await patchJobs([e.jobId], { scheduledTime: t })) saved++;
+    }
+    if (saved > 0) calendarCheckSoon();
+    return { saved, total: stops.length };
+  };
   const buildRoute = async (mode: "optimize" | "saved" = "optimize", quiet = false) => {
     const dayStops = upcomingDays.find(d => d.date === routeDate)?.stops.map(s => s.job);
     const dayJobs = (dayStops || trashJobs.filter(j => j.scheduledDate === routeDate)).filter(j => j.status !== "cancelled" && j.status !== "completed");
@@ -398,7 +421,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       } catch { res(null); }
     });
     const lastDone = [...doneToday].sort((a: any, b: any) => String(a.completedAt || a.scheduledTime || "").localeCompare(String(b.completedAt || b.scheduledTime || ""))).pop() as any;
-    const [{ coords, missing, error, far }, shopStart, gps] = await Promise.all([coordsForJobs(dayJobs), startCoords(), midRoute ? hereNow() : Promise.resolve(null)]);
+    const [{ coords, missing, error, far, same }, shopStart, gps] = await Promise.all([coordsForJobs(dayJobs), startCoords(), midRoute ? hereNow() : Promise.resolve(null)]);
     const start = midRoute
       ? (gps || (typeof lastDone?.lat === "number" && typeof lastDone?.lng === "number" ? { lat: lastDone.lat, lng: lastDone.lng } : shopStart))
       : shopStart;
@@ -426,14 +449,30 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     // owner's own start), else 9:00.
     const times = dayJobs.map(j => hhmmToMin(j.scheduledTime)).filter((n): n is number => n != null);
     const nowMin = (() => { const d = new Date(); return Math.ceil((d.getHours() * 60 + d.getMinutes() + 5) / 5) * 5; })();
-    setRouteStart(midRoute && mode === "optimize" ? Math.max(nowMin, times.length ? Math.min(...times) : 0) : (times.length ? Math.min(...times) : 540));
+    const startMin = midRoute && mode === "optimize" ? Math.max(nowMin, times.length ? Math.min(...times) : 0) : (times.length ? Math.min(...times) : 540);
+    setRouteStart(startMin);
     setRouteNote(missing ? `${missing} stop${missing !== 1 ? "s" : ""} couldn't be placed on the map${error ? " (" + error + ")" : ""} — they're at the end. Check the address on the customer.` : "");
     if (missing && !quiet) toast?.(`${missing} address${missing !== 1 ? "es" : ""} couldn't be found on the map${error ? " — " + error : ""}`, "yellow");
     if (midRoute && !missing && !far?.length) setRouteNote(`${doneToday.length} stop${doneToday.length !== 1 ? "s" : ""} already done today and left as they are. The rest start from ${gps ? "where you are now" : "your last finished stop"}, at the current time.`);
     if (far?.length) setRouteNote(`Map location looks wrong for ${far.join(", ")} (far from the other stops). Check the address on the customer; ${far.length === 1 ? "it's" : "they're"} kept in place, not routed.`);
+    if (same?.length) setRouteNote(n => `${n ? n + " " : ""}${same.join(", ")} have the exact same map spot though their addresses differ (the lookup only found the street or town), so the route can't tell them apart. Check those addresses on the customers.`);
     setRoute(entries);
-    setRouteSaved(mode === "saved");
-    if (!quiet) toast?.(mode === "saved" ? "Showing the saved order — move or lock stops, then save" : lockedHere.size > 0 ? `Optimized around ${lockedHere.size} locked stop${lockedHere.size !== 1 ? "s" : ""}. Tap "Save this order" to keep it.` : `Route built — ${dayJobs.length} stop${dayJobs.length !== 1 ? "s" : ""}. Tap "Save this order" to keep it.`, "green");
+    if (mode === "saved") {
+      setRouteSaved(true);
+      if (!quiet) toast?.("Showing the saved order — move or lock stops, then save", "green");
+      return;
+    }
+    // BUG FIX (owner report 2026-12-05: "it keeps un-optimizing the route
+    // after he optimized it"). The optimized order was only kept after a
+    // second tap on "Save this order"; without it, the next screen or
+    // reload showed the old order again. Optimize now saves at once (this
+    // day and every repeat). Moving stops by hand still waits for Save.
+    setRouteSaved(false);
+    setSavingRouteTimes(true);
+    const r = await saveRouteOrder(entries, startMin).finally(() => setSavingRouteTimes(false));
+    if (r.saved === r.total) setRouteSaved(true);
+    if (r.saved === r.total) toast?.(lockedHere.size > 0 ? `Optimized around ${lockedHere.size} locked stop${lockedHere.size !== 1 ? "s" : ""} and saved ✓ (this day and every repeat)` : `Route optimized and saved ✓ — ${dayJobs.length} stop${dayJobs.length !== 1 ? "s" : ""}, this day and every repeat`, "green");
+    else toast?.(`Optimized, but only ${r.saved} of ${r.total} stop times saved — tap "Save this order" to try again`, "yellow");
   };
 
   // ── Saved, named Routes (persisted — distinct from the ad-hoc same-day
@@ -698,8 +737,12 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
 
   const patchJobs = async (ids: string[], patch: any): Promise<boolean> => {
     setJobs?.((prev: any[]) => prev.map(j => ids.includes(j.id) ? { ...j, ...patch } : j));
+    // While this saves, a refresh can't put an older copy over it (an
+    // optimized order coming undone — owner report 2026-12-05).
+    ids.forEach(noteJobWriteStart);
     const r = await tolerantJobWrite(patch, row => (supabase as any).from("jobs").update(row).in("id", ids).select("id"),
-      cols => toast?.(`Saved, but ${cols.join(", ")} need a database update first (migration 0107) — sales tax won't stick until it runs.`, "yellow"));
+      cols => toast?.(`Saved, but ${cols.join(", ")} need a database update first (migration 0107) — sales tax won't stick until it runs.`, "yellow"))
+      .finally(() => ids.forEach(noteJobWriteEnd));
     if (r?.error) { toast?.(`Couldn't save — ${r.error.message}`, "red"); return false; }
     if (!Array.isArray(r?.data) || r.data.length === 0) { toast?.("Couldn't save — the server didn't confirm the change.", "red"); return false; }
     return true;
@@ -738,10 +781,14 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const byWeekday = usesTrashDay(editingJob, editForm);
     const dayPatch: any = byWeekday ? trashDayPatch(editingJob, editForm.trashDay as number) : {};
     const date = byWeekday ? (dayPatch.scheduledDate || editingJob.scheduledDate) : editForm.scheduledDate;
+    // A visit moved to another day is fitted into that day's saved order by
+    // map (hooks/useRoutePlacement.ts) — its old time belonged to the old day.
+    const newDay = date !== editingJob.scheduledDate;
     const patch: any = {
       cansCount: Math.max(1, parseInt(editForm.cansCount) || 1),
       ...priceJob(Number(editForm.price) || 0, { type: editForm.discType, value: Number(editForm.discValue) || 0 }, editForm.taxOn, Number(editForm.taxRate) || 0),
       ...dayPatch,
+      ...(newDay ? { scheduledTime: "" } : {}),
       scheduledDate: date,
       ...freqPatch(editForm.recurringFreq, date),
       ...(reactivating ? { status: "scheduled", dayAssignmentConfirmed: true, completedAt: null } : {}),
@@ -764,7 +811,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     if (ok && dayPatch.scheduledDate) {
       for (const other of trashJobs.filter(x => x.id !== editingJob.id && x.customerId === editingJob.customerId && x.status !== "cancelled" && x.status !== "completed")) {
         const p = trashDayPatch(other, editForm.trashDay as number);
-        if (p.scheduledDate && !(await patchJobs([other.id], p))) othersFailed++;
+        if (p.scheduledDate && !(await patchJobs([other.id], { ...p, scheduledTime: "" }))) othersFailed++;
       }
     }
     setSavingEdit(false);
@@ -1003,7 +1050,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Unassigned", "Off schedule"];
     return order.filter(l => groups[l]).map(label => ({
       label,
-      customers: groups[label].sort((a, b) => (customerTrashJob(a.id)?.scheduledTime || "99").localeCompare(customerTrashJob(b.id)?.scheduledTime || "99")),
+      // Times compared as times ("9:30" before "10:00").
+      customers: groups[label].sort((a, b) => (timeToMinutes(customerTrashJob(a.id)?.scheduledTime) ?? 9999) - (timeToMinutes(customerTrashJob(b.id)?.scheduledTime) ?? 9999)),
     }));
   })();
 
@@ -1133,7 +1181,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                   {projected && <div className="text-[10px] text-white/40">Repeat visits. Each customer's time is the same on every repeat, so an order saved here (or on the first visit) carries to all of them.</div>}
                   {showRoute ? (
                     <div className="space-y-2">
-                      <div className="text-[10px] text-white/40">Closest stop next, by address. Times count your minutes per can plus an estimated drive between stops, starting at this day's earliest time. Nothing changes until you tap "Save this order".</div>
+                      <div className="text-[10px] text-white/40">Closest stop next, by address. Times count your minutes per can plus an estimated drive between stops, starting at this day's earliest time. "Optimize this day" saves the new order at once; stops you move by hand are kept after "Save this order".</div>
         {routeNote && <div className="text-[10px] text-yellow-300/80">{routeNote}</div>}
         {route && (
           <div className="space-y-1.5 pt-2 border-t border-white/10">
@@ -1190,20 +1238,11 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                 {j && j.scheduledDate === routeDate && <button onClick={() => cancelStop(j)} className="px-1.5 py-1 rounded bg-white/5 text-white/40 hover:text-red-300 hover:bg-red-950/40 flex-shrink-0 text-[10px]" title="Customer cancelled this visit" data-cancel-stop={j.id}><X size={11} /></button>}
               </div>;
             })(); }); })()}
-            <GBtn variant="ghost" disabled={savingRouteTimes} className="!text-xs w-full !justify-center" onClick={async () => {
-              const stops = route.filter((e: any) => e.kind === "job");
+            <GBtn variant="ghost" disabled={savingRouteTimes} className="!text-xs w-full !justify-center" data-route-save onClick={async () => {
               setSavingRouteTimes(true);
-              let saved = 0;
-              for (const e of stops) {
-                const t = minToHhmm(routeStart + (e.startMinutes || 0));
-                const j = trashJobs.find(x => x.id === e.jobId);
-                if (!j || j.scheduledTime === t) { saved++; continue; }
-                if (await patchJobs([e.jobId], { scheduledTime: t })) saved++;
-              }
-              setSavingRouteTimes(false);
-              calendarCheckSoon();
-              if (saved === stops.length) setRouteSaved(true);
-              toast?.(saved === stops.length ? `Saved ${saved} stop time${saved !== 1 ? "s" : ""} for this day and every repeat — Google Calendar updates in a few seconds ✓` : `Saved ${saved} of ${stops.length} stop times`, saved === stops.length ? "green" : "yellow");
+              const { saved, total } = await saveRouteOrder(route, routeStart).finally(() => setSavingRouteTimes(false));
+              if (saved === total) setRouteSaved(true);
+              toast?.(saved === total ? `Saved ${saved} stop time${saved !== 1 ? "s" : ""} for this day and every repeat — Google Calendar updates in a few seconds ✓` : `Saved ${saved} of ${total} stop times`, saved === total ? "green" : "yellow");
             }}><Clock size={11} className="inline mr-1" />{savingRouteTimes ? "Saving…" : routeSaved ? "Saved ✓ (this day and every repeat)" : "Save this order (this day and every repeat)"}</GBtn>
           </div>
         )}

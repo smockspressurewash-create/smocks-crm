@@ -9,6 +9,7 @@
 // as the Jobs page does) is sent as is. Migration 0109 does the same check in
 // the database.
 import { supabase } from "./supabase";
+import { trackJobWrite } from "./jobSync";
 
 export function splitGuardedStatus(patch: Record<string, any>): { rest: Record<string, any>; guardedStatus: string | null } {
   const st = patch?.status;
@@ -21,8 +22,8 @@ export function splitGuardedStatus(patch: Record<string, any>): { rest: Record<s
 }
 
 // Sets the status only when the job isn't already finished or cancelled.
-export const applyGuardedStatus = (jobId: string, status: string) =>
-  (supabase as any).from("jobs").update({ status }).eq("id", jobId).not("status", "in", "(completed,cancelled)").select("id");
+export const applyGuardedStatus = (jobId: string, status: string): Promise<any> =>
+  trackJobWrite(jobId, (supabase as any).from("jobs").update({ status }).eq("id", jobId).not("status", "in", "(completed,cancelled)").select("id"));
 
 // For local state: keep a finished job finished when a guarded status arrives.
 export const mergeGuarded = (job: any, patch: Record<string, any>) => {

@@ -60,7 +60,13 @@ const DASH_POST_DEFAULTS = [
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
-import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer, nextVisitBookedOnServer } from "../../lib/jobStatusGuard";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer } from "../../lib/jobStatusGuard";
+import { trackJobWrite } from "../../lib/jobSync";
+import { isNetworkFailure, queueJobPatch } from "../../lib/jobOutbox";
+import { bookNextVisit, isStuckStop, nextRouteDay } from "../../lib/stopRepair";
+import { customerPhone, telHref } from "../../lib/customerPhone";
+import { useStopCustomers } from "../../hooks/useStopCustomers";
+import { CallLink } from "../ui/CallLink";
 import { skipVisitPlan } from "../../lib/skipVisit";
 import { cansNotOut, cansNotOutDone } from "../../lib/cansNotOut";
 import { trashChecklistOff } from "../../lib/trashChecklist";
@@ -576,9 +582,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     // job, even though arrivedAt was correctly set. "Currently on this job"
     // (in_progress, or arrived and not completed) is a real-time signal
     // that should never depend on the job's scheduled date matching today.
-    const empJobs = jobs
-      .filter((j: any) => crewIncludesEmployee(j.crew, e.id, e.user_id) && (j.scheduledDate === todayStrLive || j.status === "in_progress" || (j.arrivedAt && j.status !== "completed" && j.status !== "cancelled")))
-      .sort((a: any, b: any) => (a.scheduledTime || "").localeCompare(b.scheduledTime || ""));
+    // Route order, times compared as times ("9:30" before "10:00").
+    const empJobs = orderDayStops(jobs
+      .filter((j: any) => crewIncludesEmployee(j.crew, e.id, e.user_id) && (j.scheduledDate === todayStrLive || j.status === "in_progress" || (j.arrivedAt && j.status !== "completed" && j.status !== "cancelled"))));
     // FIX 3 (mobile round 6) — this used to fall all the way to `null` (no
     // checklist/photo card at all) for a clocked-in employee who hasn't been
     // marked "arrived" at any job yet (e.g. still driving to the first one).
@@ -660,6 +666,12 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // here, so a full route day showed "No job assigned to you today".
   const unassignedJob = (j: any) => !(Array.isArray(j.crew) && j.crew.length > 0);
   const ownerJobsToday = ownerEmpId ? jobs.filter((j: any) => (crewIncludesEmployee(j.crew, ownerEmpId, ownerEmp?.user_id) || unassignedJob(j)) && String(j.scheduledDate || "").slice(0, 10) === todayStrLive && j.status !== "cancelled") : [];
+  // Stops from earlier days that were started but never marked done (owner
+  // report 2026-12-05) — one prompt on the home page to sort them out.
+  const ownerStuckStops = ownerEmpId ? jobs.filter((j: any) => isStuckStop(j, todayStrLive) && (crewIncludesEmployee(j.crew, ownerEmpId, ownerEmp?.user_id) || unassignedJob(j))) : [];
+  // Every stop's customer, even one this phone hasn't loaded (names and
+  // numbers were missing on the home page — owner report 2026-12-05).
+  const stopCustomer = useStopCustomers([...ownerJobsToday, ...ownerStuckStops].map((j: any) => j.customerId), customers);
   const ownerJobsThisWeek = ownerEmpId ? jobs.filter((j: any) => crewIncludesEmployee(j.crew, ownerEmpId, ownerEmp?.user_id) && j.scheduledDate >= weekStartLive) : [];
   const ownerHoursToday = ownerJobsToday.reduce((s: number, j: any) => s + (Number(j.loggedHours) || 0), 0);
   const ownerHoursThisWeek = ownerJobsThisWeek.reduce((s: number, j: any) => s + (Number(j.loggedHours) || 0), 0);
@@ -722,9 +734,10 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // that was scheduled for an earlier date must still show up here — same
   // "overdue but actively being worked" gap already fixed on the Live Team
   // View pairing filter above.
-  const todayJobsList = jobs
-    .filter((j: any) => j.status !== "cancelled" && (j.scheduledDate === todayStr || j.status === "in_progress"))
-    .sort((a: any, b: any) => (a.scheduledTime || "").localeCompare(b.scheduledTime || ""));
+  // Route order, times compared as times ("9:30" before "10:00"; text
+  // sorting put 10:00 first — owner report 2026-12-05, route "still off").
+  const todayJobsList = orderDayStops(jobs
+    .filter((j: any) => j.status !== "cancelled" && (j.scheduledDate === todayStr || j.status === "in_progress")));
   // Overdue invoices — reuses `overdueInv` computed above for the smart
   // alerts row (estimates.invoiced && !paidAt && daysSince(invoicedAt) > 14),
   // matching App.tsx's `overdueCount` convention (~line 1898) rather than a
@@ -780,8 +793,24 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     setJobs((prev: any[]) => prev.map((j: any) => j.id === jid ? mergeGuarded(j, patchIn) : j));
     if (guardedStatus) applyGuardedStatus(jid, guardedStatus).then(() => {}, () => {});
     if (Object.keys(patch).length === 0) return Promise.resolve({ data: [{ id: jid }] });
-    return (supabase as any).from("jobs").update(patch).eq("id", jid).select("id")
+    // No signal: the change is kept on this phone and sent when the signal
+    // is back (lib/jobOutbox.ts). It used to just fail — the screen showed
+    // the stop done, the next refresh put "in progress" back (owner report
+    // 2026-12-05).
+    const keepForLater = (): any => {
+      if (!queueJobPatch(jid, patchIn)) {
+        toast?.("No signal, and this phone couldn't keep the change — try again when you have signal", "red");
+        return { error: new Error("No signal") };
+      }
+      toast?.("No signal — saved on this phone, it will sync on its own", "yellow");
+      return { queuedOffline: true, data: [{ id: jid }] };
+    };
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return Promise.resolve(keepForLater());
+    // A refresh can't put an older copy over this change while it saves
+    // (lib/jobSync.ts — finished stops "un-marking", 2026-12-05).
+    return trackJobWrite(jid, (supabase as any).from("jobs").update(patch).eq("id", jid).select("id")
       .then(async (result: any) => {
+        if (result?.error && isNetworkFailure(result)) return keepForLater();
         if (!result?.error && (!Array.isArray(result?.data) || result.data.length === 0)) {
           // AUDIT FIX — missing the documented RLS 0-row-silent-success check
           // (CLAUDE.md). Used for the owner's own Clock In/Out, arrival, and
@@ -806,7 +835,10 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
         }
         return result;
       })
-      .catch((e: any) => { console.error("[ownerUpdateJob] threw:", e?.message); toast?.("Failed to save — " + (e?.message || "unknown error"), "red"); return { error: e }; });
+      .catch((e: any) => {
+        if (isNetworkFailure({ error: e })) return keepForLater();
+        console.error("[ownerUpdateJob] threw:", e?.message); toast?.("Failed to save — " + (e?.message || "unknown error"), "red"); return { error: e };
+      }));
   };
 
   // FIX 2 (mobile round 5) — "My Active Job": the single job (of the owner's
@@ -829,7 +861,8 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     if (inProgress) return inProgress;
     return orderDayStops(candidates as any[])[0];
   })();
-  const ownerActiveCustomer = ownerActiveJob ? customers.find((c: any) => c.id === ownerActiveJob.customerId) : null;
+  const ownerActiveCustomer = ownerActiveJob ? stopCustomer(ownerActiveJob.customerId) || null : null;
+  const ownerActivePhone = ownerActiveJob ? customerPhone(ownerActiveCustomer, ownerActiveJob) : "";
   const ownerActiveJobProg = ownerActiveJob ? checklistProgress(ownerActiveJob) : null;
   const ownerClockIn = () => {
     if (!ownerActiveJob) return;
@@ -915,7 +948,10 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     setOwnerFinishing(true);
     // Already finished on another device (or this screen is old)? Then only
     // catch this screen up — no second card charge, text or next visit.
-    const live = await fetchServerJob(j.id);
+    // Asked for 2.5 seconds at most: with no signal the read retries for
+    // several seconds, and the stop showed "Saving…" (not done) all that
+    // time. The card charge and the next visit check the server again.
+    const live = await fetchServerJob(j.id, 2500);
     if (finishedOnServer(live)) {
       setJobs((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, ...live } : x));
       toast?.("This stop was already finished ✓", "green");
@@ -924,7 +960,16 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     }
     const patch: any = { status: "completed", completedAt: new Date().toISOString() };
     if (j.clockInAt) { patch.clockInAt = null; patch.loggedHours = Math.round(((Number(j.loggedHours) || 0) + (Date.now() - j.clockInAt) / 3600000) * 100) / 100; }
-    await ownerUpdateJob(j.id, patch);
+    const saved = await ownerUpdateJob(j.id, patch);
+    // Refused by the server (not a signal problem — that's kept and sent
+    // later): the stop stays open on screen too, and nothing is charged or
+    // texted for it.
+    if (saved?.error) {
+      setJobs((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, status: j.status, completedAt: j.completedAt ?? null, clockInAt: j.clockInAt ?? null, loggedHours: j.loggedHours } : x));
+      toast?.("Couldn't finish this stop — it's still open. Try again.", "red");
+      setOwnerFinishing(false);
+      return;
+    }
     // Owner request: charge the card on file when a trash can stop is
     // finished (lib/autoCharge.ts — Trash Cans → Settings switch).
     await chargeOnFinish({ job: { ...j, ...patch }, customer: customers.find((c: any) => c.id === j.customerId) || null, settings, saveJob: ownerUpdateJob, toast });
@@ -942,20 +987,74 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // "Finish job" on My Work and by the trash stop screen's Finish button
   // (owner request 2026-12-03), so both book it the same way.
   const ownerBookNextVisit = async (j: any) => {
-    // Never book the same next visit twice (double tap, two devices).
-    const nextDate = computeNextRecurringDate(j, j.scheduledDate);
-    const bookedHere = jobs.some((x: any) => x.id !== j.id && x.customerId === j.customerId && x.scheduledDate === nextDate && x.status !== "cancelled" && (x.serviceCategory || "") === (j.serviceCategory || "") && (x.title || "") === (j.title || ""));
-    if (bookedHere || await nextVisitBookedOnServer(j, nextDate)) { toast?.(`Stop done ✓ — next visit ${nextDate} already booked`, "green"); return; }
-    const nextJob: any = { ...nextVisitBase(j), id: uid(), googleEventId: null, status: "scheduled", scheduledDate: computeNextRecurringDate(j, j.scheduledDate), loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null, signOff: null, photos: [], videos: [], commLog: [], checklist: (j.checklist || []).map((c: any) => ({ ...c, done: false })), preChecklist: (j.preChecklist || []).map((c: any) => ({ ...c, done: false })), duringChecklist: (j.duringChecklist || []).map((c: any) => ({ ...c, done: false })), postChecklist: (j.postChecklist || []).map((c: any) => ({ ...c, done: false })), paymentStatus: undefined, amountCollected: undefined };
-    setJobs((prev: any[]) => [...prev, nextJob]);
+    // Never book the same next visit twice (double tap, two devices) —
+    // lib/stopRepair.ts, shared with the repair of stops left "in progress".
     // BUG FIX (owner report 2026-12-02: finished quarterly stops showed "Off
-    // schedule") — the next visit was a copy of the job in this tab's memory,
-    // which can carry fields the jobs table doesn't have, and PostgREST then
-    // refuses the whole row. Drop whatever column it names and try again.
-    // (The server also books any next visit still missing: trashDayTexts.ts.)
-    const r = await tolerantJobWrite(nextJob, row => (supabase as any).from("jobs").insert(row).select("id"));
-    if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) toast?.("Stop done ✓ — but the next visit didn't save" + (r?.error?.message ? ": " + r.error.message : "") + ". It will be booked automatically within a few minutes.", "yellow");
-    else toast?.(`Stop done ✓ — next visit ${nextJob.scheduledDate}`, "green");
+    // schedule") — the next visit drops any column the database refuses and
+    // tries again. (The server also books any next visit still missing:
+    // trashDayTexts.ts.)
+    const r = await bookNextVisit(j, jobs, row => setJobs((prev: any[]) => prev.some((x: any) => x.id === row.id) ? prev : [...prev, row]));
+    if (r.result === "exists") toast?.(`Stop done ✓ — next visit ${r.date} already booked`, "green");
+    else if (r.result === "failed") toast?.("Stop done ✓ — but the next visit didn't save" + (r.error ? ": " + r.error : "") + ". It will be booked automatically within a few minutes.", "yellow");
+    else if (r.result === "booked") toast?.(`Stop done ✓ — next visit ${r.date}`, "green");
+  };
+  // Stops from earlier days started but never finished: mark them done (with
+  // their arrival as the finish time, next visit booked, nothing charged or
+  // texted) or move them to the customer's next route day.
+  const [stuckBusy, setStuckBusy] = useState(false);
+  // Saves one stuck stop's fix only while the server still has it started
+  // and not finished, so a stop another device already finished or moved is
+  // left alone. Nothing changed: the server's copy is shown instead
+  // ("already"), or it's reported as not saved when the stop is still stuck
+  // there (refused — CLAUDE.md's 0-row case).
+  const fixStuckStop = async (j: any, patch: Record<string, any>): Promise<"saved" | "already" | "failed"> => {
+    // 20 s at most, so the buttons never stay on "Saving…" (CLAUDE.md).
+    const r: any = await withTimeout(trackJobWrite(j.id, (supabase as any).from("jobs").update(patch).eq("id", j.id).eq("status", "in_progress").is("completedAt", null).select("id")), 20000, "Fix stuck stop")
+      .catch((e: any) => ({ error: e }));
+    if (r?.error) return "failed";
+    if (Array.isArray(r?.data) && r.data.length > 0) {
+      setJobs((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, ...patch } : x));
+      return "saved";
+    }
+    const row = await fetchServerJob(j.id);
+    if (row && !(row.status === "in_progress" && !row.completedAt)) {
+      setJobs((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, ...row } : x));
+      return "already";
+    }
+    return "failed";
+  };
+  const fixStuckStops = async (how: "done" | "move") => {
+    const list = [...ownerStuckStops];
+    if (list.length === 0 || stuckBusy) return;
+    setStuckBusy(true);
+    let ok = 0, already = 0;
+    try {
+      for (const j of list) {
+        let patch: Record<string, any>;
+        if (how === "done") {
+          const at = Number(j.arrivedAt || j.clockInAt) || new Date(String(j.scheduledDate).slice(0, 10) + "T12:00:00").getTime();
+          patch = { status: "completed", completedAt: new Date(at).toISOString(), clockInAt: null, lunchStartAt: null };
+        } else {
+          const date = nextRouteDay(j, todayStrLive);
+          const booked = jobs.some((x: any) => x.id !== j.id && x.customerId === j.customerId && x.scheduledDate >= todayStrLive && x.status !== "cancelled" && x.status !== "completed" && (x.serviceCategory || "") === (j.serviceCategory || ""));
+          // Already on a later day: this visit just comes off the schedule.
+          patch = booked
+            ? { status: "cancelled", cancelledAt: new Date().toISOString(), clockInAt: null, commLog: [...(j.commLog || []), { id: uid(), type: "note", date: localDateStr(), note: "Started but never finished — taken off (next visit already booked)" }] }
+            : { status: "scheduled", scheduledDate: date, scheduledTime: "", arrivedAt: null, clockInAt: null, lunchStartAt: null, commLog: [...(j.commLog || []), { id: uid(), type: "note", date: localDateStr(), note: `Started ${j.scheduledDate} but never finished — moved to ${date}` }] };
+        }
+        const res = await fixStuckStop(j, patch);
+        if (res === "already") { already++; continue; }
+        if (res !== "saved") continue;
+        ok++;
+        if (how === "done" && j.isRecurring) await withTimeout(bookNextVisit({ ...j, ...patch }, jobs, row => setJobs((prev: any[]) => prev.some((x: any) => x.id === row.id) ? prev : [...prev, row])), 20000, "Book next visit").catch(() => null);
+      }
+      if (ok > 0) calendarCheckSoon();
+      const left = list.length - ok - already;
+      const what = how === "done" ? `Marked ${ok} stop${ok !== 1 ? "s" : ""} done ✓` : `Moved ${ok} stop${ok !== 1 ? "s" : ""} to the next route day ✓`;
+      const elsewhere = already > 0 ? ` ${already} ${already !== 1 ? "were" : "was"} already sorted out on another device.` : "";
+      if (left === 0) toast?.(what + elsewhere, "green");
+      else toast?.(`Saved ${ok} of ${list.length}${elsewhere ? " —" + elsewhere : ""} — ${left} didn't save, try again (check your signal)`, "red");
+    } finally { setStuckBusy(false); }
   };
   // The day's stops in order, for the route steps on My Work.
   // Every stop today in driving order; a stop with no time is placed by
@@ -1070,6 +1169,73 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
     const next = { ...w, [k]: !w[k] };
     setSettings(s => ({ ...s, dashboardWidgets: next }));
   };
+
+  // The day, step by step: every stop in order, where you are in it, and
+  // a call button on each (owner report 2026-12-05: quick dial). Also shown
+  // once the whole day is done, so "x of y done" is always on the home page.
+  const ownerStopList = ownerDayStops.length > 1 ? (
+    <div className="mb-3">
+      <div className="flex items-center justify-between text-[10px] text-white/40 mb-1.5"><span>Today's stops</span><span data-stops-done>{ownerStopsDone}/{ownerDayStops.length} done</span></div>
+      <PBar value={ownerStopsDone} max={ownerDayStops.length} />
+      {/* Whole list shown (it used to scroll inside a small box, so late
+          stops were out of sight). */}
+      <div className="mt-2 space-y-1">
+        {ownerDayStops.map((j: any, i: number) => {
+          const c = stopCustomer(j.customerId);
+          const done = j.status === "completed";
+          const current = j.id === ownerActiveJob?.id;
+          return (
+            <div key={j.id} data-stop-row className={"flex items-center gap-1 rounded-lg " + (current ? "bg-green-950/30 border border-green-700/40" : "border border-transparent")}>
+              <button onClick={() => setOwnerDetailId(j.id)} className={"flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] text-left hover:bg-white/5" + (done ? " opacity-50" : "")}>
+                {done ? <CheckCircle size={12} className="text-green-400 flex-shrink-0" /> : <span className={"w-3 text-center flex-shrink-0 " + (current ? "text-green-300" : "text-white/40")}>{i + 1}</span>}
+                <span className="w-14 flex-shrink-0 text-white/50">{clock12(j.scheduledTime)}</span>
+                <span className="flex-1 min-w-0">
+                  <span className="block truncate">{j.serviceCategory === "trash_can" ? "🗑 " : "🧽 "}{c ? `${c.firstName} ${c.lastName}` : j.address}</span>
+                  {/* Crew note set on the Trash Cans page (Will, 2026-12-04). */}
+                  {j.serviceCategory === "trash_can" && c?.notes && <span className="block truncate text-[10px] text-yellow-200/90" data-crew-note>📝 {c.notes}</span>}
+                </span>
+                {current && <span className="text-[9px] text-green-300 flex-shrink-0">{j.arrivedAt ? "Here" : "Next"}</span>}
+              </button>
+              <CallLink customer={c} job={j} className="mr-0.5" />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  ) : null;
+  // Stops from earlier days started but never finished, as one line:
+  // "2 stops from Dec 3–4 were started but never marked done".
+  const stuckDates = Array.from(new Set(ownerStuckStops.map((j: any) => String(j.scheduledDate).slice(0, 10)))).sort();
+  const stuckWhen = (() => {
+    if (stuckDates.length === 0) return "";
+    const d = (ymd: string) => new Date(ymd + "T12:00:00");
+    const md = (ymd: string) => d(ymd).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    const first = stuckDates[0], last = stuckDates[stuckDates.length - 1];
+    if (first === last) return md(first);
+    return d(first).getMonth() === d(last).getMonth() ? `${md(first)}–${d(last).getDate()}` : `${md(first)} – ${md(last)}`;
+  })();
+  const ownerStuckPrompt = ownerStuckStops.length > 0 ? (
+    <Glass className="p-4 !border-yellow-700/40" data-stuck-stops>
+      <div className="text-sm font-semibold text-yellow-200">{ownerStuckStops.length} stop{ownerStuckStops.length !== 1 ? "s" : ""} from {stuckWhen} {ownerStuckStops.length !== 1 ? "were" : "was"} started but never marked done</div>
+      <div className="mt-1.5 space-y-1">
+        {ownerStuckStops.slice(0, 8).map((j: any) => {
+          const c = stopCustomer(j.customerId);
+          return (
+            <div key={j.id} className="flex items-center gap-2 text-[11px] text-white/70">
+              <span className="flex-1 min-w-0 truncate">{j.serviceCategory === "trash_can" ? "🗑 " : "🧽 "}{c ? `${c.firstName} ${c.lastName}` : j.address} · {new Date(String(j.scheduledDate).slice(0, 10) + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}</span>
+              <CallLink customer={c} job={j} />
+            </div>
+          );
+        })}
+        {ownerStuckStops.length > 8 && <div className="text-[10px] text-white/40">+ {ownerStuckStops.length - 8} more</div>}
+      </div>
+      <div className="text-[10px] text-white/40 mt-1.5">Mark done books each one's next visit. Nothing is charged and no one is texted.</div>
+      <div className="flex gap-2 flex-wrap mt-2">
+        <GBtn onClick={() => fixStuckStops("done")} disabled={stuckBusy} className="flex-1 !justify-center !text-xs"><CheckCircle size={12} className="inline mr-1" />{stuckBusy ? "Saving…" : "Mark done"}</GBtn>
+        <GBtn variant="ghost" onClick={() => fixStuckStops("move")} disabled={stuckBusy} className="flex-1 !justify-center !text-xs">Move to next route day</GBtn>
+      </div>
+    </Glass>
+  ) : null;
 
   return (
     <div className="space-y-4">
@@ -1499,12 +1665,23 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           serve clock in" with no job assigned to themselves today saw
           nothing at all — indistinguishable from the feature not existing.
           Explicit empty state instead, so it's clear what to do next. */}
+      {ownerStuckPrompt}
       {!ownerActiveJob && (
         <Glass className="p-4 !bg-black/30">
-          <div className="flex items-center gap-2 text-xs text-white/40">
-            <Briefcase size={13} />
-            No job assigned to you today — assign yourself to a job's crew to see it here.
-          </div>
+          {ownerDayStops.length > 0 && ownerStopsDone === ownerDayStops.length ? (
+            <>
+              <div className="flex items-center gap-2 text-xs text-green-300 mb-2" data-day-done>
+                <CheckCircle size={13} />
+                All {ownerDayStops.length} stop{ownerDayStops.length !== 1 ? "s" : ""} done today ✓
+              </div>
+              {ownerStopList}
+            </>
+          ) : (
+            <div className="flex items-center gap-2 text-xs text-white/40">
+              <Briefcase size={13} />
+              No job assigned to you today — assign yourself to a job's crew to see it here.
+            </div>
+          )}
           <div className="mt-2"><OwnerShiftBar ownerEmp={ownerEmp} toast={toast} /></div>
         </Glass>
       )}
@@ -1517,33 +1694,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           </div>
           {/* The day, step by step: every stop in order, where you are in it,
               when to be at the next one, and directions there. */}
-          {ownerDayStops.length > 1 && (
-            <div className="mb-3">
-              <div className="flex items-center justify-between text-[10px] text-white/40 mb-1.5"><span>Today's stops</span><span>{ownerStopsDone}/{ownerDayStops.length} done</span></div>
-              <PBar value={ownerStopsDone} max={ownerDayStops.length} />
-              {/* Whole list shown (it used to scroll inside a small box, so
-                  late stops were out of sight). */}
-              <div className="mt-2 space-y-1">
-                {ownerDayStops.map((j: any, i: number) => {
-                  const c = customers.find((x: any) => x.id === j.customerId);
-                  const done = j.status === "completed";
-                  const current = j.id === ownerActiveJob.id;
-                  return (
-                    <button key={j.id} onClick={() => setOwnerDetailId(j.id)} className={"w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] text-left " + (current ? "bg-green-950/30 border border-green-700/40" : "border border-transparent hover:bg-white/5") + (done ? " opacity-50" : "")}>
-                      {done ? <CheckCircle size={12} className="text-green-400 flex-shrink-0" /> : <span className={"w-3 text-center flex-shrink-0 " + (current ? "text-green-300" : "text-white/40")}>{i + 1}</span>}
-                      <span className="w-14 flex-shrink-0 text-white/50">{clock12(j.scheduledTime)}</span>
-                      <span className="flex-1 min-w-0">
-                        <span className="block truncate">{j.serviceCategory === "trash_can" ? "🗑 " : "🧽 "}{c ? `${c.firstName} ${c.lastName}` : j.address}</span>
-                        {/* Crew note set on the Trash Cans page (Will, 2026-12-04). */}
-                        {j.serviceCategory === "trash_can" && c?.notes && <span className="block truncate text-[10px] text-yellow-200/90" data-crew-note>📝 {c.notes}</span>}
-                      </span>
-                      {current && <span className="text-[9px] text-green-300 flex-shrink-0">{j.arrivedAt ? "Here" : "Next"}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          {ownerStopList}
           {ownerStopsDone > 0 && !ownerActiveJob.arrivedAt && (
             <div className="text-[10px] uppercase tracking-wide text-green-300 mb-1" data-next-up>Next up · stop {ownerDayStops.findIndex((x: any) => x.id === ownerActiveJob.id) + 1} of {ownerDayStops.length}</div>
           )}
@@ -1560,7 +1711,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
                 ? `🗑 Trash can cleaning · ${Number((ownerActiveJob as any).cansCount) || 1} can${(Number((ownerActiveJob as any).cansCount) || 1) !== 1 ? "s" : ""}`
                 : ((ownerActiveJob as any).serviceType || (ownerActiveJob as any).title || "Cleaning job")}
                 {Number(ownerActiveJob.amount) > 0 ? ` · ${fmt(Number(ownerActiveJob.amount))}` : ""}</div>
-              {ownerActiveCustomer?.phone && <div className="text-white/50">📞 {ownerActiveCustomer.phone}</div>}
+              {ownerActivePhone && <div className="text-white/50">📞 {ownerActivePhone}</div>}
               {/* Trash can stops are curbside: no gate code or dog (owner request 2026-12-03). */}
               {(ownerActiveJob as any).serviceCategory !== "trash_can" && (ownerActiveCustomer as any)?.gateCode && <div className="text-yellow-200/80">Gate code: {(ownerActiveCustomer as any).gateCode}</div>}
               {(ownerActiveJob as any).serviceCategory !== "trash_can" && (ownerActiveCustomer as any)?.hasDog && <div className="text-yellow-200/80">Dog on property{(ownerActiveCustomer as any).dogName ? `: ${(ownerActiveCustomer as any).dogName}` : ""}</div>}
@@ -1597,17 +1748,21 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
             <GBtn variant="ghost" disabled={ownerSendingOtw} onClick={ownerSendOtw} className="flex-1 !justify-center !text-xs">{ownerSendingOtw ? "Sending…" : "On My Way"}</GBtn>
             <GBtn variant="ghost" disabled={ownerSendingLate} onClick={() => ownerSendRunningLate(15)} className="flex-1 !justify-center !text-xs">{ownerSendingLate ? "Sending…" : "Running Late (+15m)"}</GBtn>
           </div>
-          <div className="flex gap-2 flex-wrap mt-2">
-            <GBtn variant="ghost" onClick={() => { setOwnerTextOpen(v => !v); setOwnerProblemOpen(false); if (!ownerTextBody) setOwnerTextBody(`Hi ${ownerActiveCustomer?.firstName || "there"}, `); }} className="flex-1 !justify-center !text-xs" data-text-customer><MessageSquare size={12} className="inline mr-1" />Text customer</GBtn>
-            {ownerActiveCustomer?.phone && <a href={`tel:${String(ownerActiveCustomer.phone).replace(/[^\d+]/g, "")}`} className="flex-1 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-xs font-medium border border-white/15 bg-white/5 hover:bg-white/10 transition"><Phone size={12} />Call</a>}
-            <GBtn variant="ghost" onClick={() => { setOwnerProblemOpen(v => !v); setOwnerTextOpen(false); }} className="flex-1 !justify-center !text-xs" data-report-problem><AlertTriangle size={12} className="inline mr-1" />Report a problem</GBtn>
+          {/* Two per row on a phone: five in one line cut the labels off at
+              390px once Call showed for every customer with a number.
+              (!min-w: index.css gives every button min-width 44px on phones,
+              which beats a plain class.) */}
+          <div className="flex gap-2 flex-wrap mt-2" data-stop-actions>
+            <GBtn variant="ghost" onClick={() => { setOwnerTextOpen(v => !v); setOwnerProblemOpen(false); if (!ownerTextBody) setOwnerTextBody(`Hi ${ownerActiveCustomer?.firstName || "there"}, `); }} className="flex-1 !min-w-[7.5rem] !justify-center !text-xs" data-text-customer><MessageSquare size={12} className="inline mr-1" />Text customer</GBtn>
+            {ownerActivePhone && <a href={telHref(ownerActivePhone)} className="flex-1 !min-w-[7.5rem] inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-xs font-medium border border-white/15 bg-white/5 hover:bg-white/10 transition" data-call-active><Phone size={12} />Call</a>}
+            <GBtn variant="ghost" onClick={() => { setOwnerProblemOpen(v => !v); setOwnerTextOpen(false); }} className="flex-1 !min-w-[7.5rem] !justify-center !text-xs" data-report-problem><AlertTriangle size={12} className="inline mr-1" />Report a problem</GBtn>
             {/* Trash stops: "Cans not out" texts the customer (and charges the
                 fee with a card on file); "Skip" = cancelled or rescheduled,
                 no text, next repeat stays booked (owner request 2026-12-03). */}
             {(ownerActiveJob as any).serviceCategory === "trash_can" && ownerActiveCustomer && (cansNotOutDone(ownerActiveJob)
-              ? <span className="flex-1 inline-flex items-center justify-center px-3 py-2 rounded-xl text-xs border border-yellow-700/30 text-yellow-300" data-cans-not-out>Cans not out — sent</span>
-              : <GBtn variant="ghost" onClick={() => cansNotOut({ job: ownerActiveJob, customer: ownerActiveCustomer, settings, toast, saveJob: (p: any) => ownerUpdateJob(ownerActiveJob.id, p), canCharge: true })} className="flex-1 !justify-center !text-xs" data-cans-not-out>🗑 Cans not out</GBtn>)}
-            {!ownerActiveJob.arrivedAt && <GBtn variant="ghost" onClick={ownerCancelStop} className="flex-1 !justify-center !text-xs" data-cancel-visit><X size={12} className="inline mr-1" />Skip (cancelled / rescheduled)</GBtn>}
+              ? <span className="flex-1 !min-w-[7.5rem] inline-flex items-center justify-center px-3 py-2 rounded-xl text-xs border border-yellow-700/30 text-yellow-300" data-cans-not-out>Cans not out — sent</span>
+              : <GBtn variant="ghost" onClick={() => cansNotOut({ job: ownerActiveJob, customer: ownerActiveCustomer, settings, toast, saveJob: (p: any) => ownerUpdateJob(ownerActiveJob.id, p), canCharge: true })} className="flex-1 !min-w-[7.5rem] !justify-center !text-xs" data-cans-not-out>🗑 Cans not out</GBtn>)}
+            {!ownerActiveJob.arrivedAt && <GBtn variant="ghost" onClick={ownerCancelStop} className="flex-1 !min-w-[7.5rem] !justify-center !text-xs" data-cancel-visit><X size={12} className="inline mr-1" />Skip (cancelled / rescheduled)</GBtn>}
           </div>
           {ownerTextOpen && (
             <div className="mt-2 space-y-2" data-text-box>
@@ -1649,16 +1804,17 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           </div>
           {/* Today's jobs are already listed in My Work above, so only list
               them here when My Work isn't showing (no repeats). */}
-          {ownerActiveJob ? null : ownerJobsToday.length === 0 ? (
+          {ownerActiveJob || ownerDayStops.length > 1 ? null : ownerJobsToday.length === 0 ? (
             <div className="text-[10px] text-white/30 text-center mt-2">Clock in for the day from My Work or the Jobs page to track your hours here.</div>
           ) : (
             <div className="mt-3 space-y-1.5">
               <div className="text-[10px] text-white/40 uppercase tracking-wider">My Jobs Today</div>
               {ownerJobsToday.map((j: any) => {
-                const c = customers.find((x: any) => x.id === j.customerId);
+                const c = stopCustomer(j.customerId);
                 const prog = checklistProgress(j);
                 return (
-                  <button key={j.id} onClick={() => setOwnerDetailId(j.id)} className="w-full flex items-center gap-3 p-2.5 rounded-xl border border-white/10 bg-black/30 hover:border-green-600/40 transition text-left">
+                  <div key={j.id} className="flex items-center gap-1.5">
+                  <button onClick={() => setOwnerDetailId(j.id)} className="flex-1 min-w-0 flex items-center gap-3 p-2.5 rounded-xl border border-white/10 bg-black/30 hover:border-green-600/40 transition text-left">
                     <div className="flex-1 min-w-0">
                       <div className="text-xs font-medium truncate">{c ? `${c.firstName} ${c.lastName}` : j.address}</div>
                       <div className="text-[10px] text-white/40 truncate flex items-center gap-2">
@@ -1668,6 +1824,8 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
                     </div>
                     <ChevronRight size={13} className="text-white/30 flex-shrink-0" />
                   </button>
+                  <CallLink customer={c} job={j} />
+                  </div>
                 );
               })}
             </div>
@@ -1720,8 +1878,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           already use. */}
       {ownerDayJobsDate && (() => {
         const dayJobs = jobs
-          .filter((j: any) => crewIncludesEmployee(j.crew, ownerEmpId, ownerEmp?.user_id) && j.scheduledDate === ownerDayJobsDate && j.status !== "cancelled")
-          .sort((a: any, b: any) => (a.scheduledTime || "").localeCompare(b.scheduledTime || ""));
+          .filter((j: any) => crewIncludesEmployee(j.crew, ownerEmpId, ownerEmp?.user_id) && j.scheduledDate === ownerDayJobsDate && j.status !== "cancelled");
+        // Saved route order ("9:30" before "10:00"; text sorting put 10:00 first).
+        const dayJobsOrdered = orderDayStops(dayJobs as any[]);
         const label = new Date(ownerDayJobsDate + "T12:00:00").toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
         return (
           // z-[100], not z-50 — the FAB and toast stack are ALSO z-50 and
@@ -1746,25 +1905,27 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               </div>
             </div>
             <div className="p-4 space-y-2">
-              {dayJobs.map((j: any) => {
-                const c = customers.find((x: any) => x.id === j.customerId);
+              {dayJobsOrdered.map((j: any) => {
+                const c = stopCustomer(j.customerId);
                 const prog = checklistProgress(j);
                 return (
+                  <div key={j.id} className="flex items-center gap-1.5">
                   <button
-                    key={j.id}
                     onClick={() => { setOwnerDayJobsDate(null); setOwnerDetailId(j.id); }}
-                    className="w-full flex items-center gap-3 p-3 rounded-xl border border-white/10 bg-black/30 hover:border-green-600/40 transition text-left"
+                    className="flex-1 min-w-0 flex items-center gap-3 p-3 rounded-xl border border-white/10 bg-black/30 hover:border-green-600/40 transition text-left"
                   >
                     <div className="flex-1 min-w-0">
                       <div className="text-sm font-medium truncate">{c ? `${c.firstName} ${c.lastName}` : j.address}</div>
                       <div className="text-[10px] text-white/40 truncate flex items-center gap-2 mt-0.5">
-                        {j.scheduledTime && <span>{j.scheduledTime}</span>}
+                        {j.scheduledTime && <span>{clock12(j.scheduledTime)}</span>}
                         <span className={j.status === "completed" ? "text-green-400" : "text-white/40"}>{j.status}</span>
                         {prog && <span>{prog.done}/{prog.total} checklist</span>}
                       </div>
                     </div>
                     <ChevronRight size={13} className="text-white/30 flex-shrink-0" />
                   </button>
+                  <CallLink customer={c} job={j} />
+                  </div>
                 );
               })}
             </div>
@@ -1775,7 +1936,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
       {ownerDetailId && (() => {
         const j = jobs.find((x: any) => x.id === ownerDetailId);
         if (!j) return null;
-        const c = customers.find((x: any) => x.id === j.customerId);
+        const c = stopCustomer(j.customerId);
         return (
           // Same z-[100]/bg-black fix as the day-list modal above — this
           // wrapper previously had no background of its own at all (relying

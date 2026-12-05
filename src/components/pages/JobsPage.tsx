@@ -89,6 +89,7 @@ import { AIModelsSection } from "../ui/AIModelsSection";
 import { ChemicalModal } from "../ui/ChemicalModal";
 import { SalesTaxControl, defaultTaxRate, defaultTaxOn, TaxSplitNote } from "../ui/SalesTaxControl";
 import { jobTaxSplit, tolerantJobWrite, taxOf } from "../../lib/jobWrite";
+import { noteJobWriteStart, noteJobWriteEnd } from "../../lib/jobSync";
 import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
 import { customerMatchesSearch, textMatchesSearch } from "../../lib/customerSearch";
@@ -342,20 +343,32 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
   const saveJobStatus = (ids: string[], patch: Record<string, any>) => {
     if (ids.length === 0) return;
     setJobs((prev: any[]) => prev.map(x => ids.includes(x.id) ? { ...x, ...patch } : x));
-    tolerantJobWrite(patch, x => (supabase as any).from("jobs").update(x).in("id", ids).select("id"))
+    // Start / back to scheduled without reopening on purpose (no
+    // completedAt: null) only applies to jobs not finished or cancelled on
+    // the server, so a stale screen can't un-finish a stop (owner report
+    // 2026-12-05; lib/jobStatusGuard.ts).
+    const guarded = (patch.status === "in_progress" || patch.status === "scheduled") && !("completedAt" in patch);
+    ids.forEach(noteJobWriteStart);
+    tolerantJobWrite(patch, x => { let q = (supabase as any).from("jobs").update(x).in("id", ids); if (guarded) q = q.not("status", "in", "(completed,cancelled)"); return q.select("id"); })
       .then((r: any) => {
         if (r?.error) toast?.("Status changed here, but failed to save — " + r.error.message, "red");
+        else if ((!r?.data || r.data.length === 0) && guarded) toast?.(ids.length === 1 ? "Not changed — this job was already finished (or cancelled) on another screen" : "Not changed — these jobs were already finished (or cancelled) on another screen", "yellow");
         else if (!r?.data || r.data.length === 0) toast?.("Status changed here, but the server rejected the change", "red");
-        else if (r.data.length < ids.length) toast?.(`Only ${r.data.length} of ${ids.length} jobs saved the new status`, "red");
+        else if (r.data.length < ids.length) toast?.(guarded ? `${r.data.length} of ${ids.length} jobs changed — the rest were already finished` : `Only ${r.data.length} of ${ids.length} jobs saved the new status`, guarded ? "yellow" : "red");
       })
-      .catch((e: any) => toast?.("Status changed here, but failed to save — " + (e?.message || "unknown error"), "red"));
+      .catch((e: any) => toast?.("Status changed here, but failed to save — " + (e?.message || "unknown error"), "red"))
+      .finally(() => ids.forEach(noteJobWriteEnd));
   };
-  // Moving a job out of Completed on purpose clears its finish time, which is
-  // what lets the reopen through (lib/jobStatusGuard.ts, migration 0109).
-  const statusPatch = (ns: string): Record<string, any> => ns === "completed" ? { status: ns, completedAt: new Date().toISOString() } : { status: ns, completedAt: null };
+  // Moving a job out of Completed (or Cancelled) on purpose clears its finish
+  // time, which is what lets the reopen through (lib/jobStatusGuard.ts,
+  // migration 0109). Starting a job that isn't finished on this screen sends
+  // only the status, so it can't undo a finish made on another device.
+  const statusPatch = (ns: string, before?: any): Record<string, any> => ns === "completed"
+    ? { status: ns, completedAt: new Date().toISOString() }
+    : (before?.status === "completed" || before?.status === "cancelled" || before?.completedAt) ? { status: ns, completedAt: null } : { status: ns };
   const move = (jid, ns, extra: Record<string, any> = {}) => {
     const before = jobs.find(x => x.id === jid);
-    saveJobStatus([jid], { ...statusPatch(ns), ...extra });
+    saveJobStatus([jid], { ...statusPatch(ns, before), ...extra });
     // BUG FIX (owner report: random texts, trash cans) — these status texts
     // went out every time a job was moved, even back and forth, and to
     // weekly trash can stops. Only text on a real change, never for trash
@@ -380,7 +393,7 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
     // (lib/onMyWay.ts). Trash can stops included.
     if (ns === "completed" && before && before.status !== "completed") {
       // Card on file charged when the stop is finished (lib/autoCharge.ts).
-      chargeOnFinish({ job: { ...before, ...statusPatch(ns), ...extra }, customer: customers.find((c: any) => c.id === before.customerId) || null, settings, saveJob: (id, p) => saveJobStatus([id], p as any), toast });
+      chargeOnFinish({ job: { ...before, ...statusPatch(ns, before), ...extra }, customer: customers.find((c: any) => c.id === before.customerId) || null, settings, saveJob: (id, p) => saveJobStatus([id], p as any), toast });
       const crewOf = (x: any) => (Array.isArray(x?.crew) ? x.crew : []).map((m: any) => String(m?.id ?? m?.employeeId ?? m)).filter(Boolean);
       const mine = crewOf(before);
       const sameRun = jobs.filter((x: any) => {
@@ -1316,7 +1329,7 @@ export function JobsPage({ jobs = [], setJobs, customers = [], setCustomers = ((
         <span className="text-sm font-semibold text-purple-300">{bulkSelected.length} selected</span>
         <div className="flex gap-2 flex-wrap">
           {/* BUG FIX (audit 2026-11-17) — bulk status change only changed the screen; now saved. */}
-          {["scheduled", "in_progress", "completed", "cancelled"].map(s => <GBtn key={s} onClick={() => { saveJobStatus([...bulkSelected], s === "cancelled" ? { status: s, cancelledAt: new Date().toISOString() } : statusPatch(s)); setBulkSelected([]); toast("Updated " + bulkSelected.length + " jobs"); }} variant="ghost" className="!text-xs capitalize">{s.replace("_", " ")}</GBtn>)}
+          {["scheduled", "in_progress", "completed", "cancelled"].map(s => <GBtn key={s} onClick={() => { if (s === "cancelled") saveJobStatus([...bulkSelected], { status: s, cancelledAt: new Date().toISOString() }); else [...bulkSelected].forEach(id => saveJobStatus([id], statusPatch(s, jobs.find((x: any) => x.id === id)))); setBulkSelected([]); toast("Updated " + bulkSelected.length + " jobs"); }} variant="ghost" className="!text-xs capitalize">{s.replace("_", " ")}</GBtn>)}
           <button onClick={async () => {
             let sent = 0, failed = 0;
             for (const jid of bulkSelected) {

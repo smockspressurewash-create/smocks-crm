@@ -1664,19 +1664,21 @@ export function orderStopsShortest<T extends { lat: number; lng: number }>(stops
   return best;
 }
 
-// Builds a same-day route order for a set of jobs, each needing lat/lng and
-// an estimated on-site duration (minutes). Inserts a lunch break entry once
-// cumulative elapsed time crosses lunchEarliestMinutes (minutes since route
-// start, e.g. 240 = 4 hours in) — 0/undefined lunchMinutes skips it entirely.
-// BUG FIX (owner report) — "I clicked optimize route and it put him at the
-// very bottom... he's in Mechanicsburg ... he would have been before." The
-// order used to start at whichever stop had the earliest saved time and then
-// hop to the nearest stop each time, so once times were saved the same stop
-// always came first, and an out-of-the-way stop was simply left for last
-// even when it sat on the way. Now the route starts from the owner's start
-// address when there is one (else the best end of the route), is built
-// nearest-stop-first, and is then untangled (2-opt) until no swap of two
-// legs makes the total drive shorter.
+// "9:05", "09:05", "9:05 AM", "1:30 pm" -> minutes after midnight (null when
+// there's no time). BUG FIX (owner report 2026-12-05, route "still off"):
+// times were sorted as text, so "9:30" came after "10:00" when a time was
+// saved without a leading zero (Jobs page, Alfred, imports).
+export const timeToMinutes = (t?: string | null): number | null => {
+  const m = /^\s*(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?/i.exec(String(t || ""));
+  if (!m) return null;
+  let h = Number(m[1]); const min = Number(m[2]);
+  const ap = (m[3] || "").toLowerCase();
+  if (ap.startsWith("p") && h < 12) h += 12;
+  if (ap.startsWith("a") && h === 12) h = 0;
+  return h * 60 + min;
+};
+export const minutesToHhmm = (n: number): string => `${String(Math.floor(n / 60) % 24).padStart(2, "0")}:${String(Math.round(n) % 60).padStart(2, "0")}`;
+
 // A day's stops in the order they'll be driven (owner report 2026-12-03:
 // "David Geller, who I was supposed to see first, wasn't even on the list").
 // Stops with a time go by time. A stop with no time used to sort last (and
@@ -1685,8 +1687,9 @@ export function orderStopsShortest<T extends { lat: number; lng: number }>(stops
 // Only a stop with no time and no location goes last.
 export function orderDayStops<T extends { scheduledTime?: string; lat?: number; lng?: number }>(stops: T[]): T[] {
   const has = (j: T) => typeof j.lat === "number" && typeof j.lng === "number";
-  const timed = stops.filter(j => !!j.scheduledTime).sort((a, b) => String(a.scheduledTime).localeCompare(String(b.scheduledTime)));
-  const untimed = stops.filter(j => !j.scheduledTime);
+  const mins = (j: T) => timeToMinutes(j.scheduledTime);
+  const timed = stops.filter(j => mins(j) != null).sort((a, b) => (mins(a) as number) - (mins(b) as number));
+  const untimed = stops.filter(j => mins(j) == null);
   const out: T[] = [...timed];
   for (const j of untimed.filter(has)) {
     const placed = out.filter(has);
@@ -1705,6 +1708,77 @@ export function orderDayStops<T extends { scheduledTime?: string; lat?: number; 
   return [...out, ...untimed.filter(j => !has(j))];
 }
 
+// Where a stop with no time goes in a day that already has an order, and the
+// time that keeps it there (owner report 2026-12-05: "if he adds someone on
+// the day it just adds them on the bottom"). The stop goes where it adds the
+// least driving between the day's stops (by map location) and gets a time
+// between the stops before and after it, so no other stop moves. Returns
+// null when the day has no timed stops with a location to fit it between.
+export function placeStopInDay<T extends { id?: string; scheduledTime?: string; lat?: number; lng?: number }>(
+  day: T[], stop: { lat: number; lng: number }, opts: { gapAfterLast?: number; leadBeforeFirst?: number } = {},
+): { index: number; time: string } | null {
+  const ordered = orderDayStops(day.filter(j => timeToMinutes(j.scheduledTime) != null));
+  const placed = ordered.filter(j => typeof j.lat === "number" && typeof j.lng === "number");
+  if (placed.length === 0) return null;
+  const d = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) => haversineMiles(a.lat, a.lng, b.lat, b.lng);
+  let best = 0, bestCost = Infinity;
+  for (let i = 0; i <= placed.length; i++) {
+    const prev = placed[i - 1] as any, next = placed[i] as any;
+    const cost = (prev ? d(prev, stop) : 0) + (next ? d(stop, next) : 0) - (prev && next ? d(prev, next) : 0);
+    if (cost < bestCost - 1e-9) { bestCost = cost; best = i; }
+  }
+  const next = placed[best];
+  // Neighbours in the full order (stops without a location keep their spot).
+  const at = next ? ordered.indexOf(next) : ordered.length;
+  const before = at > 0 ? timeToMinutes(ordered[at - 1].scheduledTime) as number : null;
+  const after = at < ordered.length ? timeToMinutes(ordered[at].scheduledTime) as number : null;
+  let t: number;
+  if (before != null && after != null) t = after - before >= 2 ? before + Math.floor((after - before) / 2) : before;
+  else if (after != null) t = Math.max(0, after - (opts.leadBeforeFirst ?? 10));
+  else t = Math.min(23 * 60 + 59, (before as number) + (opts.gapAfterLast ?? 10));
+  return { index: at, time: minutesToHhmm(t) };
+}
+
+// Stops whose map location is exactly the same as a stop at a different
+// address — almost always a lookup that only found the street or the town
+// (live data 2026-12-05: one of Will's stops had another stop's exact
+// location, so the route treated the two as one place). Returns their ids.
+// Two customers at the same address (a duplex) are not counted.
+export function sameSpotStops<T extends { id: string; lat?: number; lng?: number; address?: string }>(stops: T[]): string[] {
+  const norm = (a?: string) => String(a || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const byPoint = new Map<string, T[]>();
+  for (const s of stops) {
+    if (typeof s.lat !== "number" || typeof s.lng !== "number") continue;
+    const k = `${s.lat.toFixed(5)},${s.lng.toFixed(5)}`;
+    const list = byPoint.get(k);
+    if (list) list.push(s); else byPoint.set(k, [s]);
+  }
+  const out: string[] = [];
+  byPoint.forEach(list => { if (new Set(list.map(s => norm(s.address))).size > 1) out.push(...list.map(s => s.id)); });
+  return out;
+}
+
+// Stops over several days in the order they'll be driven: by day, then each
+// day in its route order (times compared as times, not text).
+export function routeOrder<T extends { scheduledDate?: string; scheduledTime?: string; lat?: number; lng?: number }>(stops: T[]): T[] {
+  const byDay = new Map<string, T[]>();
+  for (const j of stops) { const d = String(j.scheduledDate || "").slice(0, 10); if (!byDay.has(d)) byDay.set(d, []); byDay.get(d)!.push(j); }
+  return [...byDay.keys()].sort().flatMap(d => orderDayStops(byDay.get(d)!));
+}
+
+// Builds a same-day route order for a set of jobs, each needing lat/lng and
+// an estimated on-site duration (minutes). Inserts a lunch break entry once
+// cumulative elapsed time crosses lunchEarliestMinutes (minutes since route
+// start, e.g. 240 = 4 hours in) — 0/undefined lunchMinutes skips it entirely.
+// BUG FIX (owner report) — "I clicked optimize route and it put him at the
+// very bottom... he's in Mechanicsburg ... he would have been before." The
+// order used to start at whichever stop had the earliest saved time and then
+// hop to the nearest stop each time, so once times were saved the same stop
+// always came first, and an out-of-the-way stop was simply left for last
+// even when it sat on the way. Now the route starts from the owner's start
+// address when there is one (else the best end of the route), is built
+// nearest-stop-first, and is then untangled (2-opt) until no swap of two
+// legs makes the total drive shorter.
 export function buildOptimizedRoute(
   jobs: Array<{ id: string; lat?: number; lng?: number; scheduledTime?: string; estMinutes: number }>,
   opts: { lunchMinutes?: number; lunchEarliestMinutes?: number; start?: { lat: number; lng: number } | null; keepOrder?: boolean } = {}
@@ -1714,7 +1788,7 @@ export function buildOptimizedRoute(
   if (opts.keepOrder) return routeTimes(jobs, opts);
   const withCoords = jobs.filter(j => typeof j.lat === "number" && typeof j.lng === "number");
   const withoutCoords = jobs.filter(j => !(typeof j.lat === "number" && typeof j.lng === "number"))
-    .sort((a, b) => (a.scheduledTime || "23:59").localeCompare(b.scheduledTime || "23:59"));
+    .sort((a, b) => (timeToMinutes(a.scheduledTime) ?? 1439) - (timeToMinutes(b.scheduledTime) ?? 1439));
   const ordered = orderStopsShortest(withCoords as Array<{ lat: number; lng: number } & (typeof jobs)[number]>, opts.start || null);
   return routeTimes([...ordered, ...withoutCoords], opts);
 }

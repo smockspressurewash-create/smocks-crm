@@ -5,6 +5,7 @@ import { supabase } from "./lib/supabase";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { installGlobalHaptics } from "./lib/haptics";
 import { needsPreviewSignIn, completePreviewSignIn } from "./lib/preview";
+import { pendingJobWrites } from "./lib/jobSync";
 import "./index.css";
 
 // AUDIT 1 — the only ErrorBoundary in the app previously lived INSIDE App.tsx
@@ -57,7 +58,9 @@ if (currentBundle) {
     try {
       const html = await (await fetch("/", { cache: "no-store" })).text();
       const live = html.match(/\/assets\/index-[\w-]+\.js/)?.[0];
-      if (live && live !== currentBundle) location.reload();
+      // Never in the middle of saving a job (a Finish tapped just before the
+      // phone was put away) — the next return to the app checks again.
+      if (live && live !== currentBundle) { if (pendingJobWrites() > 0) { hiddenAt = Date.now() - 60_000; return; } location.reload(); }
     } catch { /* offline — keep running the current build */ }
   });
 }

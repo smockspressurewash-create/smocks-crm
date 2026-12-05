@@ -39,7 +39,11 @@ import { skipVisitPlan } from "../../lib/skipVisit";
 import { calendarCheckSoon } from "../../lib/calendarSync";
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer, nextVisitBookedOnServer } from "../../lib/jobStatusGuard";
 import { jobPriceWithTax } from "../../lib/salesTax";
-import { orderDayStops, clock12, fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
+import { orderDayStops, routeOrder, clock12, fmt, uid, today, localDateStr, localDateKey, shiftDayStr, daysFromNow, computeJobRatingScore, setOAuthIntent, compressImageFile, getEffectiveRate, computeNextRecurringDate, weekdayLabels, normalizeJobRow, totalJobPhotoCount, mediaSrc, dataUrlToBlob, uploadJobMedia, checkVideoLimits, stripLegacyJobFields, nextVisitBase, reconcileCrewAfterAssign, getPollIntervalMs, getPayPeriodBounds, haversineMiles, resolveTermsForJobType, buildJobCalendarDescription, haptic, queueOfflineJobPatch, getPendingJobPatches, clearPendingJobPatch, fetchDriveDistance } from "../../lib/utils";
+import { customerPhone, telHref } from "../../lib/customerPhone";
+import { CallLink } from "../ui/CallLink";
+import { trackJobWrite, keepLocalJob } from "../../lib/jobSync";
+import { isNetworkFailure, queueJobPatch, flushJobOutbox } from "../../lib/jobOutbox";
 import { computeDiscountsTotal } from "../../lib/utils";
 import { useOnlineStatus } from "../../hooks/useOnlineStatus";
 import { callModel, MODELS } from "../../lib/api";
@@ -113,8 +117,11 @@ const withTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> =
 // Shifts a "HH:MM" scheduled time by +/- minutes, wrapping within a 24h day.
 // Used by Running Late so the job's scheduled time (and anything downstream
 // that reads it — calendar sync, "up next" sorting) reflects the delay.
-const shiftScheduledTime = (time: string | undefined, minutes: number): string | undefined => {
-  if (!time) return time;
+// A trash can stop's time is its place in the saved route, so Running Late
+// leaves it alone (owner report 2026-12-05: the optimized route came undone;
+// a +15 min shift moved a stop past the next one).
+const shiftScheduledTime = (time: string | undefined, minutes: number, job?: { serviceCategory?: string }): string | undefined => {
+  if (!time || job?.serviceCategory === "trash_can") return undefined;
   const [h, m] = time.split(":").map(Number);
   if (Number.isNaN(h) || Number.isNaN(m)) return time;
   const total = ((h * 60 + m + minutes) % 1440 + 1440) % 1440;
@@ -746,7 +753,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         const ownerHtml = emailShell(settings, "Crew Running Late", `<p>${customer ? customer.firstName + " " + customer.lastName : job.address} — running ~${minutes} min late${lateReasonNote.trim() ? ` (${lateReasonNote.trim()})` : ""}.</p><p>Address: ${job.address}</p>`);
         sendOwnerGmailOnly(settings as any, ownerEmail, `Running late — ${job.address}`, ownerHtml).catch(() => {});
       }
-      const newScheduledTime = shiftScheduledTime(job.scheduledTime, minutes);
+      const newScheduledTime = shiftScheduledTime(job.scheduledTime, minutes, job as any);
       onUpdateJob({
         commLog: [...(job.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: `⏱ Running late +${minutes}min — notified customer via ${lateChannel === "sms" ? "text" : "email"}${lateReasonNote.trim() ? ` (${lateReasonNote.trim()})` : ""}` }],
         ...(newScheduledTime ? { scheduledTime: newScheduledTime } : {}),
@@ -1807,8 +1814,11 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     setFastFinishing(true);
     try {
       // Finished on another device already (this screen can be old)? Then
-      // don't charge, text or book the next visit a second time.
-      if (finishedOnServer(await fetchServerJob(job.id))) {
+      // don't charge, text or book the next visit a second time. At most 2.5
+      // seconds: with no signal the read retries for several seconds before
+      // the finish was even saved on the phone (the card charge and the next
+      // visit check the server again).
+      if (finishedOnServer(await fetchServerJob(job.id, 2500))) {
         onUpdateJob({ status: "completed" } as Partial<Job>);
         toast("This stop was already finished ✓", "green");
         if (onComplete) onComplete(); else onBack();
@@ -2472,8 +2482,13 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
               {nextJob && (
                 <Glass className="p-4 !bg-blue-950/15 !border-blue-700/30">
                   <div className="text-xs text-blue-400/80 uppercase tracking-wider mb-2 font-semibold">Up Next</div>
-                  <div className="text-sm font-medium">{nextJobCustomer ? `${nextJobCustomer.firstName} ${nextJobCustomer.lastName}` : nextJob.address}</div>
-                  <div className="text-xs text-white/40 mt-0.5">{nextJob.address}{nextJob.scheduledTime ? ` · ${nextJob.scheduledTime}` : ""}</div>
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm font-medium truncate">{nextJobCustomer ? `${nextJobCustomer.firstName} ${nextJobCustomer.lastName}` : nextJob.address}</div>
+                      <div className="text-xs text-white/40 mt-0.5">{nextJob.address}{nextJob.scheduledTime ? ` · ${clock12(nextJob.scheduledTime)}` : ""}</div>
+                    </div>
+                    <CallLink customer={nextJobCustomer} job={nextJob} />
+                  </div>
                   <a href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(nextJob.address || "")}&travelmode=driving`} target="_blank" rel="noreferrer" className="mt-3 w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-blue-900/30 hover:bg-blue-800/40 border border-blue-700/30 text-blue-300 text-sm font-semibold transition">
                     <Navigation size={14} />Get Directions
                   </a>
@@ -2500,6 +2515,9 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   const trashPrice = compactTrash ? jobPriceWithTax(job, settings).total : 0;
   const trashCans = Number((job as any).cansCount) || 1;
   const trashName = customer ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim() : "";
+  // The number to call: any of the customer's phone fields, else the job's
+  // (owner report 2026-12-05: numbers missing for quick dial).
+  const stopPhone = customerPhone(customer, job);
   const bigBtn = "min-h-[52px] w-full min-w-0 flex items-center justify-center gap-2 px-3 py-3 rounded-2xl text-sm font-semibold text-center transition active:scale-[0.98] disabled:opacity-50";
   const factChip = "px-2.5 py-1.5 rounded-xl bg-white/5 border border-white/10 max-w-full break-words";
   const compactTrashBlock = !compactTrash ? null : (
@@ -2514,7 +2532,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
       <div className="flex flex-wrap gap-1.5 text-xs" data-trash-facts>
         <span className={factChip + " text-white/85"}>🗑 {trashCans} can{trashCans !== 1 ? "s" : ""}</span>
         {trashPrice > 0 && <span className={factChip + " text-green-300 font-semibold"}>{fmt(trashPrice)}</span>}
-        {customer?.phone && <a href={"tel:" + customer.phone} className={factChip + " text-blue-300 flex items-center gap-1"}><Phone size={12} />{customer.phone}</a>}
+        {stopPhone && <a href={telHref(stopPhone)} className={factChip + " text-blue-300 flex items-center gap-1"} data-call-link><Phone size={12} />{stopPhone}</a>}
       </div>
       {(job.notes || (customer as any)?.notes || job.internalNotes) && (
         <div className={"rounded-2xl p-3 space-y-1.5 text-[13px] text-white/80 break-words border " + ((customer as any)?.notes ? "bg-yellow-950/30 border-yellow-700/40" : "bg-white/5 border-white/10")} data-trash-notes>
@@ -2712,13 +2730,13 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
               </div>
               <div className="flex-1 min-w-0">
                 <div className="font-semibold">{customer.firstName} {customer.lastName}</div>
-                {customer.phone && (
-                  <a href={"tel:" + customer.phone} className="text-sm text-blue-400 flex items-center gap-1 mt-0.5">
-                    <Phone size={11} />{customer.phone}
+                {stopPhone && (
+                  <a href={telHref(stopPhone)} className="text-sm text-blue-400 flex items-center gap-1 mt-0.5" data-call-link>
+                    <Phone size={11} />{stopPhone}
                   </a>
                 )}
               </div>
-              {customer.phone && (
+              {job.address && (
                 <a href={"https://maps.google.com/?q=" + encodeURIComponent(job.address)} target="_blank" rel="noreferrer"
                   className="p-2 rounded-xl bg-blue-950/30 border border-blue-700/30 text-blue-400">
                   <MapPin size={14} />
@@ -3565,7 +3583,8 @@ function OwnerTeamPortal({ jobs, employees, customers, onClose, googleMapsKey, t
     // could fail to show jobs (including recurring ones) that WERE actually
     // assigned to them.
     : jobs.filter(j => crewIncludesEmployee(j.crew, selectedEmpId, (viewEmpForFilter as any)?.user_id));
-  const todayJobs = visibleJobs.filter(j => j.scheduledDate === todayStr && j.status !== "cancelled");
+  // Saved route order (owner report 2026-12-05: route "still off").
+  const todayJobs = orderDayStops(visibleJobs.filter(j => j.scheduledDate === todayStr && j.status !== "cancelled"));
 
   if (selectedJobId) {
     const job = jobs.find(j => j.id === selectedJobId);
@@ -3680,7 +3699,7 @@ function OwnerTeamPortal({ jobs, employees, customers, onClose, googleMapsKey, t
                         {c && (
                           <div className="text-xs text-white/50 flex items-center gap-2 flex-wrap">
                             <span>{c.firstName} {c.lastName}</span>
-                            {c.phone && <a href={`tel:${c.phone}`} onClick={(e: React.MouseEvent) => e.stopPropagation()} className="text-blue-400/80 hover:text-blue-300 flex items-center gap-0.5"><Phone size={9} />{c.phone}</a>}
+                            {customerPhone(c, j) && <a href={telHref(customerPhone(c, j))} onClick={(e: React.MouseEvent) => e.stopPropagation()} className="text-blue-400/80 hover:text-blue-300 flex items-center gap-0.5" data-call-link><Phone size={9} />{customerPhone(c, j)}</a>}
                           </div>
                         )}
                       </div>
@@ -4299,20 +4318,12 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     if (pending.length === 0) return;
     setSyncingOffline(true);
     (async () => {
-      let succeeded = 0;
-      for (const p of pending) {
-        try {
-          const { rest: replayRest, guardedStatus: replayStatus } = splitGuardedStatus(p.patch as any);
-          if (replayStatus) await applyGuardedStatus(p.jobId, replayStatus);
-          const res = Object.keys(replayRest).length === 0 ? { data: [{ id: p.jobId }] } : await withTimeout<any>((supabase as any).from("jobs").update(replayRest).eq("id", p.jobId).select("id"), 20000, "Offline sync");
-          if (!res?.error && res?.data?.length > 0) { clearPendingJobPatch(p.jobId); succeeded++; }
-        } catch (e: any) {
-          console.warn("[OfflineSync] failed to replay patch for job", p.jobId, ":", e?.message);
-        }
-      }
+      // Shared with the owner's screens (lib/jobOutbox.ts): a start status is
+      // replayed guarded, so it can't undo a finish made elsewhere.
+      const r = await flushJobOutbox().catch(() => ({ sent: 0, refused: 0, left: getPendingJobPatches().length }));
       setPendingSyncCount(getPendingJobPatches().length);
       setSyncingOffline(false);
-      if (succeeded > 0) toast?.(`Synced ${succeeded} offline change${succeeded !== 1 ? "s" : ""} ✓`, "green");
+      if (r.sent > 0) toast?.(`Synced ${r.sent} offline change${r.sent !== 1 ? "s" : ""} ✓`, "green");
     })();
   }, [isOnline]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -4720,7 +4731,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
   const [mileageEstimating, setMileageEstimating] = useState(false);
   const autoEstimateMileage = async () => {
     const dateStr = mileageForm.date || localDateStr();
-    const dayJobs = myJobs.filter(j => j.scheduledDate === dateStr && j.address).sort((a, b) => (a.scheduledTime || "").localeCompare(b.scheduledTime || ""));
+    const dayJobs = orderDayStops(myJobs.filter(j => j.scheduledDate === dateStr && j.address));
     const origin = mileageForm.from.trim() || homeBaseAddress || dayJobs[0]?.address;
     const destination = mileageForm.to.trim() || dayJobs[dayJobs.length - 1]?.address;
     if (!origin || !destination) { toast("No jobs found on " + dateStr + " to estimate from — enter From/To manually", "yellow"); return; }
@@ -4943,7 +4954,14 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     if (!empSession || !myEmployee) return;
     const empId = myEmployee.id;
     const empUserId = (myEmployee as any).user_id;
+    // A refresh older than one already applied is dropped, and a job changed
+    // on this phone since a refresh left keeps this phone's copy (owner
+    // report 2026-12-05: finished stops "un-marking" — lib/jobSync.ts).
+    // Numbered in the order they leave (not by the clock, which can be set back).
+    let sentSeq = 0, appliedSeq = 0;
     const load = async () => {
+      const fetchStartedAt = Date.now();
+      const fetchSeq = ++sentSeq;
       try {
         // FIX 3 (mobile round 8) — root cause of "not all assigned jobs show
         // on the calendar": this used to try narrowing by crew membership
@@ -4971,11 +4989,13 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
         // win against a more recent local change, or the clock-out → clock-in
         // toggle can revert mid-air on the next poll tick and look stuck.
         const EMPLOYEE_OWNED_FIELDS = ["clockInAt", "lunchStartAt", "lunchMinutes", "lunchExceeded", "loggedHours"] as const;
-        if (Array.isArray(data) && data.length > 0) {
+        if (Array.isArray(data) && data.length > 0 && fetchSeq > appliedSeq) {
+          appliedSeq = fetchSeq;
           setJobs(prev => {
             const supabaseMap = new Map(data.map((j: any) => [j.id, j]));
             const merged = prev.map(j => {
               if (!supabaseMap.has(j.id)) return j;
+              if (keepLocalJob(j.id, fetchStartedAt)) return j;
               const remote = supabaseMap.get(j.id);
               const next = { ...j, ...remote };
               // BLOCKER 2 fix — only let the local copy win when it actually
@@ -5230,7 +5250,8 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
   // lastShiftDate) so a job started the night before keeps counting as
   // "today" until 4am, not local midnight.
   const todayStr = shiftDayStr();
-  const todayJobs = myJobs.filter(j => j.scheduledDate === todayStr && j.status !== "cancelled");
+  // Saved route order, times compared as times (owner report 2026-12-05).
+  const todayJobs = orderDayStops(myJobs.filter(j => j.scheduledDate === todayStr && j.status !== "cancelled"));
 
   // BUG FIX (audit 2026-11-17) — week, pay-period and "today" dates used UTC,
   // so in the evening the crew saw the wrong week and hours. Use local dates.
@@ -5275,13 +5296,9 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
   const weekJobsDone = weekJobs.filter(j => j.status === "completed").length;
   const weekPay = weekHours * (myEmployee?.hourlyRate || 0);
 
-  const upNextJob = [...myJobs]
-    .filter(j => j.scheduledDate >= todayStr && j.status !== "completed")
-    .sort((a, b) => {
-      const da = a.scheduledDate + (a.scheduledTime || "23:59");
-      const db = b.scheduledDate + (b.scheduledTime || "23:59");
-      return da.localeCompare(db);
-    })[0] ?? null;
+  // Next open stop in route order ("9:30" before "10:00"; text sorting put
+  // 10:00 first — owner report 2026-12-05).
+  const upNextJob = routeOrder(myJobs.filter(j => j.scheduledDate >= todayStr && j.status !== "completed" && j.status !== "cancelled"))[0] ?? null;
   const upNextCustomer = upNextJob ? findCustomer(upNextJob.customerId) : null;
 
   const payStart = (() => { const d = new Date(); d.setDate(d.getDate() - 14); return localDateKey(d); })();
@@ -5362,20 +5379,26 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
       // offline queue, so "I'm here" tapped offline never set the job in
       // progress. Queue it too; the replay below still sends it guarded, so
       // it can't undo a finish.
-      queueOfflineJobPatch(jobId, guardedStatus ? { ...patch, status: guardedStatus } : patch);
+      // Not kept (phone storage full): reported as not saved, never as queued.
+      if (!queueJobPatch(jobId, guardedStatus ? { ...patch, status: guardedStatus } : patch)) return Promise.resolve({ error: new Error("No signal, and this phone couldn't keep the change — try again when you have signal") });
       setPendingSyncCount(getPendingJobPatches().length);
       return Promise.resolve({ queuedOffline: true });
     }
     const attempt = () => withTimeout<any>((supabase as any).from("jobs").update(patch).eq("id", jobId).select("id"), 20000, "Job save");
-    return attempt()
+    // While this saves, a refresh can't put an older copy of the job over it
+    // (lib/jobSync.ts — finished stops "un-marking", 2026-12-05).
+    return trackJobWrite(jobId, attempt()
       .catch((e: any) => { console.warn("[updateJob] first attempt failed/timed out — retrying once:", e?.message); return attempt().catch((e2: any) => ({ error: e2 })); })
       .then(async (result: any) => {
         // A retry-exhausted failure while offline (e.g. the device dropped
         // connectivity mid-save, after the initial onLine check above
         // passed) queues for later instead of surfacing as a hard error —
         // same reasoning as the up-front check.
-        if (result?.error && typeof navigator !== "undefined" && !navigator.onLine) {
-          queueOfflineJobPatch(jobId, patch);
+        // Weak signal counts too (requests time out while the phone still
+        // says it's online) — owner report 2026-12-05: finished stops
+        // "un-marking" after a Finish that never reached the server.
+        if (result?.error && ((typeof navigator !== "undefined" && !navigator.onLine) || isNetworkFailure(result))
+          && queueJobPatch(jobId, guardedStatus ? { ...patch, status: guardedStatus } : patch)) {
           setPendingSyncCount(getPendingJobPatches().length);
           return { queuedOffline: true };
         }
@@ -5402,7 +5425,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
         }
         return result;
       })
-      .catch((e: any) => { console.warn("[updateJob] failed to save:", e?.message); return { error: e }; });
+      .catch((e: any) => { console.warn("[updateJob] failed to save:", e?.message); return { error: e }; }));
   };
 
   // FEATURE 3 — the owner's own Complete button (JobsPage.tsx) already
@@ -6857,15 +6880,14 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     const customer = findCustomer(job.customerId);
     // Next job today (or soonest after) that isn't this one, completed, or
     // cancelled — shown on the post-completion summary with directions.
-    const nextJob = myJobs
-      .filter(j => j.id !== job.id && j.status !== "completed" && j.status !== "cancelled" && j.scheduledDate >= todayStr)
-      .sort((a, b) => (a.scheduledDate + (a.scheduledTime || "23:59")).localeCompare(b.scheduledDate + (b.scheduledTime || "23:59")))[0] || null;
+    const nextJob = routeOrder(myJobs
+      .filter(j => j.id !== job.id && j.status !== "completed" && j.status !== "cancelled" && j.scheduledDate >= todayStr))[0] || null;
     const nextJobCustomer = nextJob ? findCustomer(nextJob.customerId) || null : null;
     // FEATURE (round 13, item 20) — every OTHER job scheduled later today
     // (not just the immediate next one), for the Running Late cascade prompt.
-    const laterJobsToday = myJobs
-      .filter(j => j.id !== job.id && j.status !== "completed" && j.status !== "cancelled" && j.scheduledDate === todayStr && (j.scheduledTime || "23:59") > (job.scheduledTime || ""))
-      .sort((a, b) => (a.scheduledTime || "23:59").localeCompare(b.scheduledTime || "23:59"))
+    const todayRoute = orderDayStops(myJobs.filter(j => j.scheduledDate === todayStr && j.status !== "cancelled" && (j.id === job.id || j.status !== "completed")));
+    const hereAt = todayRoute.findIndex(j => j.id === job.id);
+    const laterJobsToday = (hereAt >= 0 ? todayRoute.slice(hereAt + 1) : todayRoute.filter(j => j.id !== job.id))
       .map(j => ({ job: j, customer: findCustomer(j.customerId) || null }));
     return (
       <JobDetailView
@@ -7001,7 +7023,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
           const ownerMsg = emailShell(settings, "Crew Running Late", `<p>${myEmployee.firstName} ${myEmployee.lastName} is running ~${minutes} min late to ${job.address}${lateNote.trim() ? ` (${lateNote.trim()})` : ""}.</p>`);
           sendOwnerGmailOnly(settings as any, ownerEmail, `Running late — ${job.address}`, ownerMsg).catch(() => {});
         }
-        const newScheduledTime = shiftScheduledTime(job.scheduledTime, minutes);
+        const newScheduledTime = shiftScheduledTime(job.scheduledTime, minutes, job as any);
         updateJob(job.id, {
           commLog: [...(job.commLog || []), { id: uid(), type: "note" as const, date: localDateStr(), note: `⏱ Running late +${minutes}min${lateNote.trim() ? ` (${lateNote.trim()})` : ""} — customer notified via ${lateCardChannel === "sms" ? "text" : "email"}` }],
           ...(newScheduledTime ? { scheduledTime: newScheduledTime } : {}),
@@ -7074,11 +7096,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
               {customer ? (
                 <div className="text-xs text-white/50 flex items-center gap-2 flex-wrap">
                   <span>{customer.firstName} {customer.lastName}</span>
-                  {customer.phone && (
-                    <a href={`tel:${customer.phone}`} onClick={(e: React.MouseEvent) => e.stopPropagation()} className="text-blue-400/80 hover:text-blue-300 flex items-center gap-0.5">
-                      <Phone size={9} />{customer.phone}
-                    </a>
-                  )}
+                  {customerPhone(customer, job) && <span className="flex items-center gap-0.5 text-white/40"><Phone size={9} />{customerPhone(customer, job)}</span>}
                 </div>
               ) : job.customerId ? (
                 <div className="text-xs text-white/30 italic">Customer info loading...</div>
@@ -7115,6 +7133,13 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
             className="flex items-center gap-1 text-[10px] text-blue-400/70 hover:text-blue-300 transition flex-shrink-0">
             <Navigation size={10} />Directions
           </a>
+          {/* Tap to call, outside the card's own button so it always dials. */}
+          {customerPhone(customer, job) && (
+            <a href={telHref(customerPhone(customer, job))} onClick={(e: React.MouseEvent) => e.stopPropagation()} data-call-link
+              className="flex items-center gap-1 px-2 py-1.5 rounded-xl bg-green-950/30 border border-green-700/40 text-green-300 text-[10px] font-semibold flex-shrink-0">
+              <Phone size={10} />Call
+            </a>
+          )}
           {driveTimes[job.id] && (
             <span className="text-[10px] text-white/40 flex-shrink-0">🚗 ~{driveTimes[job.id]}</span>
           )}
@@ -7613,9 +7638,8 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                 above this component's Portal render) — tapping a card here
                 opens the identical job detail view, nothing duplicated. */}
             {(() => {
-              const upNext3 = myJobs
-                .filter(j => j.status !== "completed" && j.status !== "cancelled" && j.scheduledDate >= todayStr)
-                .sort((a, b) => (a.scheduledDate + (a.scheduledTime || "23:59")).localeCompare(b.scheduledDate + (b.scheduledTime || "23:59")))
+              const upNext3 = routeOrder(myJobs
+                .filter(j => j.status !== "completed" && j.status !== "cancelled" && j.scheduledDate >= todayStr))
                 .slice(0, 3);
               // Today's open jobs are already in the Today's Jobs list below,
               // so this card only shows when today has none left (no repeats).
@@ -7642,8 +7666,9 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                         j.priority === "high" ? "bg-orange-400" :
                         j.priority === "low" ? "bg-white/20" : "bg-blue-400";
                       return (
-                        <button key={j.id} onClick={() => setSelectedJobId(j.id)}
-                          className="w-full flex items-center gap-3 p-2.5 rounded-xl bg-white/5 border border-white/10 hover:bg-white/10 hover:border-red-600/30 transition text-left">
+                        <div key={j.id} className="flex items-center gap-1.5">
+                        <button onClick={() => setSelectedJobId(j.id)}
+                          className="flex-1 min-w-0 flex items-center gap-3 p-2.5 rounded-xl bg-white/5 border border-white/10 hover:bg-white/10 hover:border-red-600/30 transition text-left">
                           <span className={"w-2 h-2 rounded-full flex-shrink-0 " + priorityDot} title={`${j.priority || "normal"} priority`} />
                           <div className="flex-1 min-w-0">
                             <div className="text-xs font-semibold text-white truncate">{c ? `${c.firstName} ${c.lastName}` : "Unknown Customer"}</div>
@@ -7653,7 +7678,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                           </div>
                           <div className="flex flex-col items-end flex-shrink-0 gap-1">
                             <div className="text-[11px] font-semibold text-white/70 whitespace-nowrap">
-                              {isToday ? (j.scheduledTime || "Today") : new Date(j.scheduledDate + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "numeric", day: "numeric" })}
+                              {isToday ? (j.scheduledTime ? clock12(j.scheduledTime) : "Today") : new Date(j.scheduledDate + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "numeric", day: "numeric" })}
                             </div>
                             <div className={"text-[9px] px-1.5 py-0.5 rounded-full font-bold uppercase " +
                               (j.status === "in_progress" ? "bg-yellow-900/40 text-yellow-300" : "bg-blue-900/40 text-blue-300")}>
@@ -7662,6 +7687,8 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                           </div>
                           <ChevronRight size={14} className="text-white/20 flex-shrink-0" />
                         </button>
+                        <CallLink customer={c} job={j} />
+                        </div>
                       );
                     })}
                   </div>
@@ -9056,8 +9083,8 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                         to the end of their day, same convention already used
                         elsewhere in this file (e.g. findNextJob). */}
                     <Group label="Today" jobs={orderDayStops(todayGrp)} />
-                    <Group label="This Week" jobs={[...weekGrp].sort((a, b) => (a.scheduledDate + (a.scheduledTime || "23:59")).localeCompare(b.scheduledDate + (b.scheduledTime || "23:59")))} />
-                    <Group label="Upcoming" jobs={[...upcomingGrp].sort((a, b) => (a.scheduledDate + (a.scheduledTime || "23:59")).localeCompare(b.scheduledDate + (b.scheduledTime || "23:59")))} collapsed={upcomingCollapsed} onToggle={() => setUpcomingCollapsed(c => !c)} />
+                    <Group label="This Week" jobs={routeOrder(weekGrp)} />
+                    <Group label="Upcoming" jobs={routeOrder(upcomingGrp)} collapsed={upcomingCollapsed} onToggle={() => setUpcomingCollapsed(c => !c)} />
                     <Group label="Past / Completed" jobs={earlierGrp.sort((a, b) => b.scheduledDate.localeCompare(a.scheduledDate))} collapsed={pastCollapsed} onToggle={() => setPastCollapsed(c => !c)} />
                   </>
                 )}

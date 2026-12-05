@@ -1123,7 +1123,9 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
         throw new Error("No phone or email on file for this customer.");
       }
       const newScheduledTime = (() => {
-        if (!job.scheduledTime) return undefined;
+        // A trash can stop's time is its place in the saved route; moving it
+        // reordered the day (owner report 2026-12-05).
+        if (!job.scheduledTime || (job as any).serviceCategory === "trash_can") return undefined;
         const [h, m] = job.scheduledTime.split(":").map(Number);
         const d = new Date(); d.setHours(h, m + minutes, 0, 0);
         return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
