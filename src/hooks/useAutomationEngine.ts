@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import type { Automation, AutomationStep, Job, Customer, Estimate, Referral, AppSettings, Employee, Goal } from "../types";
 import { today, daysSince, recurringFreqs, daysFromNow, localDateKey } from "../lib/utils";
 import { twilioSend, logOutboundSmsToInbox, sendOwnerGmailOnly, emailShell, emailButton } from "../lib/messaging";
+import { automationReaches } from "../lib/automationAudience";
 
 interface AutomationEngineProps {
   automations: Automation[];
@@ -22,7 +23,7 @@ interface AutomationEngineProps {
   toast: (msg: string) => void;
 }
 
-const SMS_TEMPLATES: Record<string, string> = {
+export const SMS_TEMPLATES: Record<string, string> = {
   new_lead:             "Hi {{first_name}}! Thanks for reaching out to Crew Boss. I'll send your estimate shortly. — Will",
   estimate_followup:    "Hi {{first_name}}, just checking in on your estimate. Ready to approve and get on the schedule? View & approve here: {{payment_link}} — Will @ Crew Boss",
   estimate_expiring:    "Hi {{first_name}}, your Crew Boss estimate for {{amount}} expires in 48 hours. Lock in this price here: {{payment_link}} — Crew Boss",
@@ -200,6 +201,19 @@ export const classifyTrigger = (labelRaw: string): Category | null => {
   if (/performance (report|summary)/.test(t)) return "employee_performance_report";
   if (/every monday|weekly/.test(t)) return "weekly_scheduled";
   return null;
+};
+
+// The standard text a workflow sends when its message box is left empty —
+// shown in the workflow editor so the owner can see (and replace) it.
+const TEMPLATE_KEY_BY_CATEGORY: Record<string, string> = {
+  job_reminder_morning: "job_reminder", estimate_viewed: "estimate_viewed_ack", maintenance: "maintenance_reminder",
+  recurring_service_due: "recurring_due", payment_overdue: "payment_overdue_7", abandoned_estimate: "abandoned_estimate_1",
+  owner_reschedule_request: "owner_reschedule", owner_unassigned_job: "owner_unassigned",
+};
+export const standardSmsFor = (triggerLabel: string): string => {
+  const cat = classifyTrigger(triggerLabel);
+  if (!cat) return "";
+  return SMS_TEMPLATES[TEMPLATE_KEY_BY_CATEGORY[cat] || cat] || "";
 };
 
 interface Candidate {
@@ -1257,8 +1271,9 @@ export function useAutomationEngine({
             // Trash can stops are weekly and have their own texts (Trash Cans
             // page). An automation only reaches them when it's switched on for
             // trash cans (Automations → "Include trash can jobs").
-            if ((cand.job as any)?.serviceCategory === "trash_can" && !(auto as any).includeTrashCans) continue;
-            if ((auto as any).onlyTrashCans && (cand.job as any)?.serviceCategory !== "trash_can") continue;
+            // "Trash can customers only" also covers job-less triggers
+            // (birthday, re-engage…) by checking the customer's jobs.
+            if (!automationReaches(auto, cand as any, jobs)) continue;
             if (dir.conditions.some(c => !evalCondition(c, cand, { jobs, referrals, settings }))) continue;
             let ok: boolean;
             if (spec.direction === "before") {

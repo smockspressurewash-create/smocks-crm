@@ -13,6 +13,8 @@
 import { chargeSavedPaymentMethod } from "./stripe";
 import { twilioSend, logOutboundSmsToInbox } from "./messaging";
 import { fmt, localDateStr, uid, withTimeout } from "./utils";
+import { taxOf } from "./jobWrite";
+import { defaultTaxRate } from "../components/ui/SalesTaxControl";
 
 export const DEFAULT_CANS_NOT_OUT_TEXT = "Hi {first}, we stopped by for your trash can cleaning today but your cans weren't at the curb, so we couldn't clean them. — {company}";
 
@@ -29,6 +31,20 @@ export const cansNotOutMessage = (settings: any, customer: any, feeLine = ""): s
   return feeLine ? `${body} ${feeLine}` : body;
 };
 
+// BUG FIX (2026-12-05) — the cans-not-out fee was charged with no sales tax.
+// Same switch and rate as trash can jobs (lib/salesTax.ts): tax is on unless
+// "trash cans: no sales tax" is set, at the business rate (6% if unset). The
+// charge, the confirm box, the customer's text and the job all use `total`.
+export const cansNotOutFee = (settings: any): { base: number; tax: number; total: number; rate: number; label: string } => {
+  const name = String(settings?.trashCanInconvenienceFeeName || "Cans Not Out Fee").toLowerCase();
+  const base = Number(settings?.trashCanInconvenienceFeeAmount) || 15;
+  const rate = settings?.trashCanTaxOn !== false ? defaultTaxRate(settings) : 0;
+  const tax = rate > 0 ? taxOf(base, rate) : 0;
+  const total = Math.round((base + tax) * 100) / 100;
+  const label = tax > 0 ? `${fmt(total)} ${name} (${fmt(base)} + ${fmt(tax)} sales tax)` : `${fmt(total)} ${name}`;
+  return { base, tax, total, rate, label };
+};
+
 export async function cansNotOut(o: {
   job: any; customer: any; settings: any; toast?: (m: string, t?: string) => void;
   saveJob: (patch: any) => any; canCharge: boolean;
@@ -37,11 +53,11 @@ export async function cansNotOut(o: {
   if (!customer) { toast?.("No customer on this stop", "red"); return false; }
   if (cansNotOutDone(job)) { toast?.("Cans not out was already sent for this stop", "yellow"); return false; }
   const feeName = settings?.trashCanInconvenienceFeeName || "Cans Not Out Fee";
-  const feeAmount = Number(settings?.trashCanInconvenienceFeeAmount) || 15;
+  const { total: feeAmount, label: feeLabel } = cansNotOutFee(settings);
   const hasCard = !!(customer.savedPaymentMethodId && customer.stripeCustomerId);
   const willCharge = o.canCharge && hasCard;
   const name = `${customer.firstName || ""} ${customer.lastName || ""}`.trim() || "this customer";
-  const what = [customer.phone ? "text them" : "", willCharge ? `charge the ${fmt(feeAmount)} ${feeName.toLowerCase()}` : ""].filter(Boolean).join(" and ");
+  const what = [customer.phone ? "text them" : "", willCharge ? `charge the ${feeLabel}` : ""].filter(Boolean).join(" and ");
   if (!window.confirm(`Cans not out at ${name}'s?${what ? ` We'll ${what}.` : " (No phone on file, so no text.)"}`)) return false;
 
   let charged = false;
@@ -55,7 +71,7 @@ export async function cansNotOut(o: {
   }
 
   let texted = false;
-  const body = cansNotOutMessage(settings, customer, charged ? `A ${fmt(feeAmount)} ${feeName.toLowerCase()} was charged to your card on file.` : "");
+  const body = cansNotOutMessage(settings, customer, charged ? `A ${feeLabel} was charged to your card on file.` : "");
   if (customer.phone) {
     try {
       await withTimeout(twilioSend(settings, customer.phone, body), 15000, "Cans not out text");

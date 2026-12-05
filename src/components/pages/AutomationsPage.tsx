@@ -33,6 +33,8 @@ import { useAutomationEngine } from "../../hooks/useAutomationEngine";
 import { Glass } from "../ui/Glass";
 import { GBtn } from "../ui/GBtn";
 import { GInput } from "../ui/GInput";
+import { DraftNumberInput } from "../ui/DraftNumberInput";
+import { audienceOf, audienceFlags } from "../../lib/automationAudience";
 import { GDate } from "../ui/GDate";
 import { GSel } from "../ui/GSel";
 import { GTxt } from "../ui/GTxt";
@@ -119,6 +121,12 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
   };
 
   const openBuilder = (data = null) => setBuilderOpen({ open: true, data: data || { name: "", category: "other", icon: "⚡", steps: [{ id: uid(), type: "trigger", label: "Choose a trigger…" }] } });
+  // A copy starts switched OFF, so making one never doubles up texts; turn it
+  // on from its card once it says what you want.
+  const duplicate = (a: any) => openBuilder({
+    name: (a.name || "Workflow") + " (copy)", category: a.category, icon: a.icon, description: a.description, trigger: a.trigger, action: a.action,
+    steps: (a.steps || []).map((s: any) => ({ ...s, id: uid() })), includeTrashCans: !!a.includeTrashCans, onlyTrashCans: !!a.onlyTrashCans, startOff: true,
+  });
 
   const catOf = a => {
     const t = (a.trigger || a.steps?.[0]?.label || "").toLowerCase();
@@ -349,10 +357,12 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                 <div className="text-sm font-semibold flex items-center gap-1.5">🛡 Max Automation Sends Per Day</div>
                 <div className="text-xs text-white/50 mt-0.5 max-w-xl">Caps how many customers can be reached by automations in a single day, across every workflow combined. If a batch would exceed this, the extra sends are held back with a warning instead of going out — raise it if you're running a planned mass promo.</div>
               </div>
-              <GInput
-                type="number" min="1" step="1"
+              {/* BUG FIX (Will, 2026-12-04) — this box snapped back to 50 the
+                  moment it was emptied, so 5 could never become 10. */}
+              <DraftNumberInput
+                step="1" inputMode="numeric" min={1} fallback={50} data-max-sends-day
                 value={settings?.automationMaxSendsPerDay ?? 50}
-                onChange={(e: any) => setSettings((s: any) => ({ ...s, automationMaxSendsPerDay: Math.max(1, Number(e.target.value) || 50) }))}
+                onCommit={n => setSettings((s: any) => ({ ...s, automationMaxSendsPerDay: Math.round(n) }))}
                 className="!w-24 !text-sm flex-shrink-0"
               />
             </div>
@@ -369,11 +379,11 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                 <div className="text-sm font-semibold flex items-center gap-1.5">⏱ Max Sends Per Hour</div>
                 <div className="text-xs text-white/50 mt-0.5 max-w-xl">Throttles how fast a big approved batch actually goes out, independent of the daily cap above. Leave blank/0 for no hourly limit.</div>
               </div>
-              <GInput
-                type="number" min="0" step="1"
+              <DraftNumberInput
+                step="1" inputMode="numeric" min={0} fallback={0} blankWhenZero data-max-sends-hour
                 value={settings?.automationMaxSendsPerHour ?? ""}
                 placeholder="No limit"
-                onChange={(e: any) => setSettings((s: any) => ({ ...s, automationMaxSendsPerHour: Math.max(0, Number(e.target.value) || 0) }))}
+                onCommit={n => setSettings((s: any) => ({ ...s, automationMaxSendsPerHour: Math.round(n) }))}
                 className="!w-24 !text-sm flex-shrink-0"
               />
             </div>
@@ -382,11 +392,11 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                 <div className="text-sm font-semibold flex items-center gap-1.5">⏱ Max Sends Per Minute</div>
                 <div className="text-xs text-white/50 mt-0.5 max-w-xl">The tightest throttle of the three — caps burst rate within any single minute. Leave blank/0 for no per-minute limit.</div>
               </div>
-              <GInput
-                type="number" min="0" step="1"
+              <DraftNumberInput
+                step="1" inputMode="numeric" min={0} fallback={0} blankWhenZero data-max-sends-minute
                 value={settings?.automationMaxSendsPerMinute ?? ""}
                 placeholder="No limit"
-                onChange={(e: any) => setSettings((s: any) => ({ ...s, automationMaxSendsPerMinute: Math.max(0, Number(e.target.value) || 0) }))}
+                onCommit={n => setSettings((s: any) => ({ ...s, automationMaxSendsPerMinute: Math.round(n) }))}
                 className="!w-24 !text-sm flex-shrink-0"
               />
             </div>
@@ -410,7 +420,7 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
               <div className="grid md:grid-cols-2 gap-3 mt-3 pt-3 border-t border-amber-700/20">
                 <div>
                   <label className="text-xs text-white/60 mb-1 block">Late threshold (minutes)</label>
-                  <GInput type="number" value={settings?.lateThresholdMinutes ?? 15} onChange={(e: any) => setSettings((s: any) => ({ ...s, lateThresholdMinutes: Number(e.target.value) }))} className="!text-xs" />
+                  <DraftNumberInput inputMode="numeric" min={1} fallback={15} value={settings?.lateThresholdMinutes ?? 15} onCommit={n => setSettings((s: any) => ({ ...s, lateThresholdMinutes: n }))} className="!text-xs" />
                 </div>
                 <div>
                   <label className="text-xs text-white/60 mb-1 block">Message template</label>
@@ -439,7 +449,7 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
               </div>
               <div>
                 <label className="text-xs text-white/60 mb-1 block">Send hour (24h, local time)</label>
-                <GInput type="number" min="0" max="23" value={settings?.ownerSummaryHour ?? 18} onChange={(e: any) => setSettings((s: any) => ({ ...s, ownerSummaryHour: Math.max(0, Math.min(23, Number(e.target.value) || 0)) }))} className="!text-xs" />
+                <DraftNumberInput inputMode="numeric" min={0} max={23} fallback={18} value={settings?.ownerSummaryHour ?? 18} onCommit={n => setSettings((s: any) => ({ ...s, ownerSummaryHour: Math.round(n) }))} className="!text-xs" />
               </div>
             </div>
           </Glass>
@@ -454,10 +464,10 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                 <div className="text-sm font-semibold flex items-center gap-1.5">👑 VIP Customer Threshold</div>
                 <div className="text-xs text-white/50 mt-0.5 max-w-xl">Lifetime spend at which a customer counts as a VIP. Used by the "VIP customer milestone" trigger and the "Customer is a VIP" condition.</div>
               </div>
-              <GInput
-                type="number" min="1" step="50"
+              <DraftNumberInput
+                step="50" min={1} fallback={2000}
                 value={settings?.automationVipSpendThreshold ?? 2000}
-                onChange={(e: any) => setSettings((s: any) => ({ ...s, automationVipSpendThreshold: Math.max(1, Number(e.target.value) || 2000) }))}
+                onCommit={n => setSettings((s: any) => ({ ...s, automationVipSpendThreshold: n }))}
                 className="!w-28 !text-sm flex-shrink-0"
               />
             </div>
@@ -535,7 +545,7 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
             return (
               <div
                 key={a.id}
-                className="group relative rounded-2xl border transition-all duration-200"
+                className="group relative rounded-2xl border transition-all duration-200 cursor-pointer"
                 style={{
                   background: isActive ? "rgba(0,0,0,0.5)" : "rgba(0,0,0,0.3)",
                   borderColor: hovered ? (isActive ? "#9333ea60" : "#ffffff20") : (isActive ? "#7c3aed30" : "#7f1d1d20"),
@@ -543,14 +553,21 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                 }}
                 onMouseEnter={() => setHoveredId(a.id)}
                 onMouseLeave={() => setHoveredId(null)}
+                // BUG FIX (Will, 2026-12-04: "I can't actually click on them…
+                // I can't edit them") — Edit only showed on mouse hover, which
+                // a phone never has. Tapping the card now opens the editor.
+                onClick={() => openBuilder(a)}
+                role="button"
+                data-workflow-card={a.id}
               >
                 {/* Active indicator bar */}
                 {isActive && <div className="absolute top-0 left-0 right-0 h-0.5 rounded-t-2xl bg-gradient-to-r from-purple-500 to-blue-500" />}
 
                 <div className="p-4">
                   {/* Card header */}
-                  <div className="flex items-start justify-between gap-3 mb-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                  {/* Wraps on a phone so the name isn't cut to "Day-…". */}
+                  <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1 basis-[55%]">
                       <div className="text-2xl flex-shrink-0">{a.icon || "⚡"}</div>
                       <div className="min-w-0">
                         <div className="font-bold text-sm leading-tight truncate">{a.name}</div>
@@ -561,7 +578,7 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <div className="flex items-center gap-1.5 flex-shrink-0 flex-wrap justify-end" onClick={e => e.stopPropagation()}>
                       {/* Run count badge */}
                       {(a.count || 0) > 0 && (
                         <div className="px-2 py-0.5 rounded-full text-[9px] font-bold border" style={{ background: "rgba(147,51,234,0.15)", borderColor: "#9333ea40", color: "#c084fc" }}>
@@ -587,13 +604,15 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                       >
                         {a.autoApprove ? "Auto-send" : "Ask first"}
                       </button>
+                      {/* Who it goes to — changed in the editor (tap the card). */}
                       <button
                         data-trash-toggle
-                        onClick={() => setAutomations(automations.map(x => x.id === a.id ? { ...x, includeTrashCans: !(x as any).includeTrashCans } as any : x))}
-                        title={(a as any).includeTrashCans ? "Also runs for trash can jobs — click to skip them" : "Skips trash can jobs — click to include them"}
-                        className={"flex-shrink-0 px-1.5 py-0.5 rounded-lg border text-[9px] font-semibold transition " + ((a as any).includeTrashCans ? "bg-amber-950/40 border-amber-700/40 text-amber-300" : "bg-white/5 border-white/10 text-white/40")}
+                        data-audience={audienceOf(a)}
+                        onClick={() => openBuilder(a)}
+                        title="Who this goes to — tap to change"
+                        className={"flex-shrink-0 px-1.5 py-0.5 rounded-lg border text-[9px] font-semibold transition " + (audienceOf(a) === "trash" ? "bg-amber-950/60 border-amber-500/60 text-amber-200" : audienceOf(a) === "everyone" ? "bg-amber-950/40 border-amber-700/40 text-amber-300" : "bg-white/5 border-white/10 text-white/40")}
                       >
-                        {(a as any).includeTrashCans ? "Trash cans: on" : "Trash cans: off"}
+                        {audienceOf(a) === "trash" ? "🗑 Trash can customers only" : audienceOf(a) === "everyone" ? "Trash cans: on" : "Trash cans: off"}
                       </button>
                     </div>
                   </div>
@@ -623,13 +642,17 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
                         : <><span className="w-1.5 h-1.5 rounded-full bg-white/20 inline-block" /> Never triggered</>
                       }
                     </div>
-                    {/* Action buttons — appear on hover */}
-                    <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-all duration-150">
+                    {/* Action buttons — always shown on phones (no hover there),
+                        on hover on a computer. */}
+                    <div className="flex gap-1 sm:opacity-0 sm:group-hover:opacity-100 transition-all duration-150" onClick={e => e.stopPropagation()}>
                       <button onClick={() => testRun(a)} title="Test run" className="p-1.5 rounded-lg hover:bg-green-900/30 text-white/40 hover:text-green-400 transition flex items-center gap-1 text-[10px]">
                         <Play size={11} /> Test
                       </button>
                       <button onClick={() => openBuilder(a)} title="Edit" className="p-1.5 rounded-lg hover:bg-purple-900/30 text-white/40 hover:text-purple-400 transition flex items-center gap-1 text-[10px]">
                         <Edit size={11} /> Edit
+                      </button>
+                      <button onClick={() => duplicate(a)} title="Make a copy to change" data-duplicate-workflow className="p-1.5 rounded-lg hover:bg-blue-900/30 text-white/40 hover:text-blue-300 transition flex items-center gap-1 text-[10px]">
+                        <Copy size={11} /> Copy
                       </button>
                       <button onClick={() => del(a.id)} title="Delete" className="p-1.5 rounded-lg hover:bg-red-900/30 text-white/40 hover:text-red-400 transition">
                         <Trash2 size={11} />
@@ -712,6 +735,14 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
         // carry these forward from the CURRENT stored automation, never from
         // the builder's draft.
         const existing = d.id ? automations.find(a => a.id === d.id) : null;
+        // An older trigger/action-only workflow opened and saved without
+        // changing its steps stays exactly as it was (no steps), so its
+        // timing and send memory don't change (VisualWorkflowBuilder legacySteps).
+        const st = d.steps || [];
+        if (existing && !(existing.steps || []).length && st.length === 2 && st[0].id === "legacy-trigger" && st[1].id === "legacy"
+          && st[0].label === existing.trigger && !st[1].messageBody && (st[1].channel || "sms") === "sms" && st[1].label === (existing.action || "Send message")) {
+          d = { ...d, steps: [], keptLegacy: true };
+        }
         const newAuto = {
           id: d.id || uid(), name: d.name, trigger: firstTrigger?.label || "Manual", action: firstAction?.label || "",
           steps: d.steps, isWorkflow: true, category: d.category, icon: d.icon, description: d.description,
@@ -725,10 +756,17 @@ export function AutomationsPage({ automations = [], setAutomations, jobs = [], c
           // setting above instead of silently defaulting to "ask first".
           autoApprove: existing ? existing.autoApprove : !!(settings as any)?.automationDefaultAutoApprove,
         };
+        // Keep anything else the stored workflow carries (e.g. createdByAlfred)
+        // and save who it goes to — the audience flags used to be dropped on
+        // every save, which quietly switched trash can workflows off them.
+        if (existing) for (const k of Object.keys(existing)) if (!(k in newAuto)) (newAuto as any)[k] = (existing as any)[k];
+        Object.assign(newAuto, audienceFlags(d.audience || audienceOf(existing || d)));
+        if (!existing && d.startOff) newAuto.active = false;
+        if (d.keptLegacy) { newAuto.trigger = existing.trigger; newAuto.action = existing.action || ""; }
         if (existing) setAutomations(automations.map(a => a.id === d.id ? newAuto : a));
         else setAutomations([...automations, newAuto]);
         setBuilderOpen({ open: false, data: null });
-        toast("Workflow saved · " + d.steps.length + " steps");
+        toast(!existing && d.startOff ? "Copy saved — it's OFF until you switch it on" : d.keptLegacy ? "Workflow saved" : "Workflow saved · " + d.steps.length + " steps");
       }} />
     </div>
   );

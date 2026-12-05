@@ -41,11 +41,15 @@ import { Stat } from "./Stat";
 import { PBar } from "./PBar";
 import { PageFade } from "./PageFade";
 import { TimeframeSelector } from "./TimeframeSelector";
+import { DraftNumberInput } from "./DraftNumberInput";
+import { standardSmsFor } from "../../hooks/useAutomationEngine";
+import { AUDIENCE_OPTIONS, audienceOf, type AutomationAudience } from "../../lib/automationAudience";
 
 const checkCondition = (check: string, ctx: any) => true;
 
 export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }: { open: boolean; data: any; onClose: () => void; onSave: (d: any) => void; settings?: any }) {
-  const [w, setW] = useState({ id: "", name: "", category: "other", icon: "📋", description: "", steps: [] });
+  const [w, setW] = useState<any>({ id: "", name: "", category: "other", icon: "📋", description: "", steps: [], audience: "cleaning" as AutomationAudience, startOff: false });
+  const panelRef = useRef<HTMLDivElement>(null);
   const [selectedIdx, setSelectedIdx] = useState(null);
   const [showNodePicker, setShowNodePicker] = useState(null);
   const [testRunning, setTestRunning] = useState(false);
@@ -54,13 +58,22 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
 
   useEffect(() => {
     if (open && data) {
-      setW({ id: data.id, name: data.name || "Untitled Workflow", category: data.category || "other", icon: data.icon || "📋", description: data.description || "", steps: data.steps?.length ? data.steps : [{ id: uid(), type: "trigger", label: "Choose a trigger…" }] });
+      setW({ id: data.id, name: data.name || "Untitled Workflow", category: data.category || "other", icon: data.icon || "📋", description: data.description || "", steps: data.steps?.length ? data.steps : legacySteps(data), audience: audienceOf(data), startOff: !!data.startOff });
       setSelectedIdx(0);
       setShowNodePicker(null);
       setTestLog([]);
     }
   }, [open, data]);
 
+  // An older workflow saved with only a trigger/action name (no steps) used
+  // to open as a blank "Choose a trigger…" — editing it then threw away what
+  // it did. Show it as its two real steps instead. The action keeps the id
+  // "legacy" so the engine's "already sent" memory still matches and nobody
+  // who already got this text gets it again (see AutomationsPage onSave).
+  function legacySteps(d: any) {
+    if (!d?.trigger) return [{ id: uid(), type: "trigger", label: "Choose a trigger…" }];
+    return [{ id: "legacy-trigger", type: "trigger", label: d.trigger }, { id: "legacy", type: "action", channel: "sms", label: d.action || "Send message" }];
+  }
   const updateStep = (idx, patch) => setW(prev => ({ ...prev, steps: prev.steps.map((s, i) => i === idx ? { ...s, ...patch } : s) }));
   const insertStep = (afterIdx, type) => {
     const defaults = {
@@ -245,9 +258,12 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
       <div className="-mx-5 -mt-5 -mb-5 flex flex-col" style={{ height: "min(90vh, 880px)" }}>
 
         {/* ── Toolbar ── */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-red-900/30 bg-black/80 backdrop-blur flex-shrink-0">
+        <div className="flex items-center flex-wrap gap-2 md:gap-3 px-3 md:px-4 py-3 border-b border-red-900/30 bg-black/80 backdrop-blur flex-shrink-0">
+          {/* Phone: name on its own row, clear of the modal's floating ✕. */}
+          <div className="flex items-center gap-2 min-w-0 basis-full md:basis-auto md:flex-1 pr-12 md:pr-0">
           <button onClick={() => { const icons = ["⚡","🔔","📬","🤖","🔨","💰","⭐","🎯","🌸","❄️"]; setW(p => ({ ...p, icon: icons[Math.floor(Math.random()*icons.length)] })); }} className="text-2xl hover:scale-110 transition cursor-pointer" title="Click to change">{w.icon}</button>
-          <input value={w.name} onChange={e => setW({ ...w, name: e.target.value })} placeholder="Workflow name…" className="flex-1 bg-transparent font-bold text-base focus:outline-none border-b border-transparent focus:border-red-500/50 pb-0.5 transition-colors" />
+          <input value={w.name} onChange={e => setW({ ...w, name: e.target.value })} placeholder="Workflow name…" data-workflow-name className="flex-1 min-w-0 bg-transparent font-bold text-base focus:outline-none border-b border-transparent focus:border-red-500/50 pb-0.5 transition-colors" />
+          </div>
           <div className="hidden md:flex items-center gap-2 text-[10px] text-white/40">
             <span className="px-2 py-1 bg-white/5 rounded">{w.steps.length} steps</span>
             <span className="px-2 py-1 bg-white/5 rounded capitalize">{w.category}</span>
@@ -256,14 +272,16 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
             {testRunning ? <><div className="w-3 h-3 border border-green-400 border-t-transparent rounded-full animate-spin inline-block mr-1.5" />Testing…</> : <><Play size={11} className="inline mr-1" />Test Run</>}
           </GBtn>
           <GBtn variant="ghost" onClick={onClose} className="!py-1.5 !text-xs">Cancel</GBtn>
-          <GBtn onClick={() => { if (!w.name.trim()) return; onSave(w); }} disabled={!w.name.trim()} className="!py-1.5 !text-sm"><Save size={13} className="inline mr-1.5" />Save</GBtn>
+          <GBtn onClick={() => { if (!w.name.trim()) return; onSave(w); }} disabled={!w.name.trim()} className="!py-1.5 !text-sm" data-save-workflow><Save size={13} className="inline mr-1.5" />Save</GBtn>
         </div>
 
-        <div className="flex flex-1 overflow-hidden">
+        {/* Phone (390px): canvas on top, settings panel below, one scroll.
+            The side-by-side layout left the canvas ~40px wide on a phone. */}
+        <div className="flex flex-col md:flex-row flex-1 overflow-y-auto md:overflow-hidden">
 
           {/* ── Canvas ── */}
-          <div className="flex-1 overflow-auto bg-[#080808] relative" style={{ backgroundImage: "radial-gradient(circle, rgba(255,255,255,0.035) 1px, transparent 1px)", backgroundSize: "24px 24px" }}>
-            <div className="flex flex-col items-center py-8 px-4 gap-0 min-w-[320px]">
+          <div className="md:flex-1 md:overflow-auto bg-[#080808] relative flex-shrink-0" style={{ backgroundImage: "radial-gradient(circle, rgba(255,255,255,0.035) 1px, transparent 1px)", backgroundSize: "24px 24px" }}>
+            <div className="flex flex-col items-center py-6 md:py-8 px-3 md:px-4 gap-0 md:min-w-[320px]">
               {/* START */}
               <div className="flex flex-col items-center">
                 <div className="px-5 py-2 rounded-full bg-black border border-white/10 text-[10px] text-white/30 font-mono uppercase tracking-widest">WORKFLOW START</div>
@@ -282,7 +300,7 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
                   <div key={step.id} className="flex flex-col items-center w-full max-w-[380px]">
                     {/* Node card */}
                     <div
-                      onClick={() => setSelectedIdx(isSel ? null : idx)}
+                      onClick={() => { setSelectedIdx(isSel ? null : idx); if (!isSel && window.innerWidth < 768) setTimeout(() => panelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }}
                       className={"w-full rounded-2xl border-2 cursor-pointer transition-all duration-200 shadow-lg " + (isSel ? style.border + " ring-2 " + style.ring + "/30" : "border-white/10 hover:border-white/25")}
                       style={isSel ? { boxShadow: "0 0 30px " + style.glow + ", 0 4px 20px rgba(0,0,0,0.6)" } : { boxShadow: "0 2px 12px rgba(0,0,0,0.5)" }}
                     >
@@ -345,9 +363,9 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
           </div>
 
           {/* ── Config Panel ── */}
-          <div className="w-80 flex-shrink-0 border-l border-red-900/25 bg-[#0c0c0c] flex flex-col overflow-hidden">
+          <div ref={panelRef} className="w-full md:w-80 flex-shrink-0 border-t md:border-t-0 md:border-l border-red-900/25 bg-[#0c0c0c] flex flex-col md:overflow-hidden" data-workflow-panel>
             {selected ? (
-              <div className="flex-1 overflow-y-auto">
+              <div className="md:flex-1 md:overflow-y-auto">
                 {/* Panel header */}
                 <div className={"px-4 py-3 flex items-center gap-2 flex-shrink-0 " + ns.bg}>
                   <span className="text-lg">{ns.icon}</span>
@@ -413,7 +431,8 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
                             {aiDrafting ? <><div className="w-2.5 h-2.5 border border-purple-400 border-t-transparent rounded-full animate-spin" />Drafting…</> : <><Zap size={9} />AI Draft</>}
                           </button>
                         </div>
-                        <GTxt rows={5} value={selected.messageBody || ""} onChange={e => updateStep(selectedIdx, { messageBody: e.target.value })} placeholder={"Hi {{first_name}}, " + (selected.channel === "sms" ? "your service is confirmed for {{date}}. — Crew Boss" : "thank you for choosing Crew Boss…")} className="!text-xs font-mono" />
+                        <GTxt rows={5} value={selected.messageBody || ""} onChange={e => updateStep(selectedIdx, { messageBody: e.target.value })} placeholder={standardSmsFor(w.steps[0]?.label || "") || ("Hi {{first_name}}, " + (selected.channel === "sms" ? "your service is confirmed for {{date}}. — Crew Boss" : "thank you for choosing Crew Boss…"))} className="!text-xs font-mono" />
+                        {!selected.messageBody && standardSmsFor(w.steps[0]?.label || "") && <div className="text-[10px] text-white/40 mt-1">Left empty, the standard text above (in grey) is sent. Type here to send your own words instead.</div>}
                         {selected.channel === "sms" && selected.messageBody && <div className={"text-[10px] mt-1 " + (selected.messageBody.length > 160 ? "text-yellow-400" : "text-white/30")}>{selected.messageBody.length}/160 chars{selected.messageBody.length > 160 ? " · " + Math.ceil(selected.messageBody.length/160) + " segments" : ""}</div>}
                         {/* Merge tag buttons */}
                         <div className="flex flex-wrap gap-1 mt-2">
@@ -449,7 +468,7 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="text-[10px] text-white/40 mb-1 block">Amount</label>
-                          <GInput type="number" min="1" max="365" value={selected.duration || 1} onChange={e => { const v = Number(e.target.value); updateStep(selectedIdx, { duration: v, label: "Wait " + v + " " + (selected.unit||"day") + (v !== 1 ? "s" : "") }); }} className="!text-xs" />
+                          <DraftNumberInput key={selected.id} inputMode="numeric" min={1} max={365} fallback={1} value={selected.duration || 1} onCommit={v => { v = Math.round(v); updateStep(selectedIdx, { duration: v, label: "Wait " + v + " " + (selected.unit||"day") + (v !== 1 ? "s" : "") }); }} className="!text-xs" />
                         </div>
                         <div>
                           <label className="text-[10px] text-white/40 mb-1 block">Unit</label>
@@ -532,6 +551,21 @@ export function VisualWorkflowBuilder({ open, data, onClose, onSave, settings }:
 
             {/* ── Workflow meta ── */}
             <div className="border-t border-red-900/20 p-3 space-y-2 flex-shrink-0 bg-black/60">
+              {/* Who gets it (Will, 2026-12-04: "a new text to send the trash
+                  can client specifically"). The background runner and the
+                  in-app engine both apply this (lib/automationAudience.ts). */}
+              <div data-workflow-audience>
+                <label className="text-[9px] text-white/35 uppercase tracking-wider block mb-1">Who gets it</label>
+                <div className="grid gap-1">
+                  {AUDIENCE_OPTIONS.map(o => (
+                    <button key={o.value} type="button" onClick={() => setW((p: any) => ({ ...p, audience: o.value }))} data-audience-pick={o.value}
+                      className={"text-left text-[11px] px-2.5 py-2 rounded-lg border transition " + (w.audience === o.value ? "bg-amber-600/20 border-amber-500/50 text-amber-100" : "bg-black/40 border-white/10 text-white/55 hover:text-white")}>
+                      {w.audience === o.value ? "✓ " : ""}{o.label}
+                      <span className="block text-[9px] text-white/35">{o.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="text-[9px] text-white/35 uppercase tracking-wider block mb-1">Category</label>

@@ -9,7 +9,7 @@ import React, { useState, useEffect } from "react";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
 import { orderDayStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG, trashDayPatch, trashWeekday } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
-import { DEFAULT_CANS_NOT_OUT_TEXT } from "../../lib/cansNotOut";
+import { DEFAULT_CANS_NOT_OUT_TEXT, cansNotOutFee } from "../../lib/cansNotOut";
 import { customerMatchesSearch } from "../../lib/customerSearch";
 import { jobTaxSplit, taxOf, tolerantJobWrite } from "../../lib/jobWrite";
 import type { Job, Customer, AppSettings } from "../../types";
@@ -20,6 +20,7 @@ import { chargeSavedPaymentMethod, matchStripeCards } from "../../lib/stripe";
 import { Glass } from "../ui/Glass";
 import { GBtn } from "../ui/GBtn";
 import { GInput } from "../ui/GInput";
+import { DraftNumberInput } from "../ui/DraftNumberInput";
 import { GSel } from "../ui/GSel";
 import { Badge } from "../ui/Badge";
 import { Stat } from "../ui/Stat";
@@ -578,7 +579,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     const cust = cf(job.customerId);
     if (!cust?.stripeCustomerId || !cust?.savedPaymentMethodId) { toast?.("No card on file for this customer yet", "yellow"); return; }
     const feeName = (settings as any)?.trashCanInconvenienceFeeName || "Cans Not Out Fee";
-    const feeAmount = Number((settings as any)?.trashCanInconvenienceFeeAmount) || 15;
+    // Fee + trash-can sales tax (lib/cansNotOut.ts), same as the stop-screen button.
+    const feeAmount = cansNotOutFee(settings).total;
     setChargingPendingId(job.id);
     // BUG FIX (audit 2026-11-17) — a failed save after a successful charge
     // said "Charge failed" and left the row, so the owner charged again.
@@ -659,8 +661,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   const [editingJob, setEditingJob] = useState<Job | null>(null);
   // trashDay: the customer's weekday (0 = Sun ... 6 = Sat). pickDate: the
   // owner opened "pick an exact date instead", so the date box is used.
-  type EditForm = { scheduledDate: string; recurringFreq: string; cansCount: string; price: string; priceAuto: boolean; discType: "amount" | "percent"; discValue: string; taxOn: boolean; taxRate: number | string; trashDay: number | null; pickDate: boolean };
-  const [editForm, setEditForm] = useState<EditForm>({ scheduledDate: "", recurringFreq: "weekly", cansCount: "1", price: "", priceAuto: true, discType: "amount", discValue: "", taxOn: true, taxRate: 6, trashDay: null, pickDate: false });
+  type EditForm = { scheduledDate: string; recurringFreq: string; cansCount: string; price: string; priceAuto: boolean; discType: "amount" | "percent"; discValue: string; taxOn: boolean; taxRate: number | string; trashDay: number | null; pickDate: boolean; crewNote: string };
+  const [editForm, setEditForm] = useState<EditForm>({ scheduledDate: "", recurringFreq: "weekly", cansCount: "1", price: "", priceAuto: true, discType: "amount", discValue: "", taxOn: true, taxRate: 6, trashDay: null, pickDate: false, crewNote: "" });
   const [savingEdit, setSavingEdit] = useState(false);
 
   const openEditJob = (j: Job) => {
@@ -677,6 +679,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       discType: d0?.type === "percent" ? "percent" : "amount", discValue: d0 ? String(d0.value) : "",
       taxOn, taxRate: Number((j as any).taxRate) > 0 ? Number((j as any).taxRate) : trashTaxRate,
       trashDay: trashWeekday(j), pickDate: false,
+      crewNote: String((cf(j.customerId) as any)?.notes || ""),
     });
   };
   // Owner request (Will, 2026-12-04): a repeating customer's schedule is
@@ -744,6 +747,18 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       ...(reactivating ? { status: "scheduled", dayAssignmentConfirmed: true, completedAt: null } : {}),
     };
     const ok = await patchJobs([editingJob.id], patch);
+    // Note for the crew (Will, 2026-12-04: "trash cans behind their house").
+    // Saved as the customer's notes, which My Work and the crew's stop screen
+    // already show, so it follows every repeat visit automatically.
+    let noteFailed = "";
+    const cust = cf(editingJob.customerId);
+    const newNote = editForm.crewNote.trim();
+    if (ok && cust && newNote !== String((cust as any).notes || "").trim()) {
+      setCustomers?.((prev: any[]) => prev.map(x => x.id === cust.id ? { ...x, notes: newNote } : x));
+      const r = await (supabase as any).from("customers").update({ notes: newNote }).eq("id", cust.id).select("id");
+      if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) noteFailed = r?.error?.message || "the server didn't confirm it";
+    }
+    if (noteFailed) toast?.(`Schedule saved, but the crew note didn't save — ${noteFailed}`, "red");
     // Any other open trash visit this customer has moves to the same day.
     let othersFailed = 0;
     if (ok && dayPatch.scheduledDate) {
@@ -1169,6 +1184,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                 <span className="flex-1 min-w-0">
                   <span className="flex items-center gap-2 min-w-0"><span className="text-white/70 shrink-0">{clock(routeStart + (entry.startMinutes || 0))}</span><span className="truncate">{c ? `${c.firstName} ${c.lastName}` : "Customer"}</span></span>
                   <span className="block text-[10px] text-white/40 truncate">{j?.address}</span>
+                  {(c as any)?.notes && <span className="block text-[11px] text-yellow-200/90 line-clamp-2 break-words" data-crew-note>📝 {(c as any).notes}</span>}
                 </span>
                 <span className="text-white/40 shrink-0 text-[10px] text-right">{entry.driveMinutes ? <>{entry.driveMinutes}m drive<br /></> : null}{(j as any)?.cansCount || 1} cans · ~{entry.estMinutes}m</span>
                 {j && j.scheduledDate === routeDate && <button onClick={() => cancelStop(j)} className="px-1.5 py-1 rounded bg-white/5 text-white/40 hover:text-red-300 hover:bg-red-950/40 flex-shrink-0 text-[10px]" title="Customer cancelled this visit" data-cancel-stop={j.id}><X size={11} /></button>}
@@ -1198,7 +1214,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                       {ordered.map(({ job, projected: rep }, i) => {
                         const c = cf(job.customerId);
                         return (
-                          <div key={job.id + date} className="flex items-center gap-3 p-2.5 rounded-lg bg-black/30 border border-white/10 text-xs">
+                          <div key={job.id + date} className="flex flex-wrap items-center gap-3 p-2.5 rounded-lg bg-black/30 border border-white/10 text-xs">
                             <div className="w-16 flex-shrink-0 text-white/70">{job.scheduledTime ? clock(hhmmToMin(job.scheduledTime) ?? 0) : <span className="text-white/30">{i + 1}.</span>}</div>
                             <div className="flex-1 min-w-0">
                               <div className="font-medium truncate">{c ? `${c.firstName} ${c.lastName}` : "Customer"}</div>
@@ -1210,6 +1226,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                             </div>
                             {!rep && <button onClick={() => cancelStop(job)} className="px-2 py-1 rounded bg-white/5 text-white/50 hover:text-red-300 hover:bg-red-950/40 flex-shrink-0 text-[10px]" title="Customer cancelled this visit" data-cancel-stop={job.id}><X size={11} className="inline mr-0.5" />Cancel</button>}
                             <button onClick={() => openEditJob(job)} className="p-1.5 rounded bg-white/5 text-white/50 hover:text-white flex-shrink-0" title="Edit"><Edit2 size={11} /></button>
+                            {/* Crew note (Will, 2026-12-04), full width under the stop. */}
+                            {(c as any)?.notes && <div className="basis-full text-[12px] text-yellow-200/90 line-clamp-2 break-words -mt-1" data-crew-note>📝 {(c as any).notes}</div>}
                           </div>
                         );
                       })}
@@ -1253,6 +1271,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                       </span>
                     </div>
                     <div className="text-[10px] text-white/40 flex items-center gap-1 truncate"><MapPin size={9} className="flex-shrink-0" />{c.address || "No address"}</div>
+                    {(c as any).notes && <div className="text-[10px] text-yellow-200/90 truncate" data-crew-note>📝 {(c as any).notes}</div>}
                     {custJob && <div className="text-[10px] text-white/30 mt-0.5">{!active ? "Tap to put back on the schedule" : (custJob as any).dayAssignmentConfirmed === false ? "Unassigned — see Planning" : `${custJob.isRecurring && trashWeekday(custJob) != null ? "Trash day: " + WEEKDAY_NAMES[trashWeekday(custJob) as number] + " · " : ""}Next: ${dayLabel(custJob.scheduledDate || "")}${custJob.scheduledTime ? " · " + clock(hhmmToMin(custJob.scheduledTime) ?? 0) : ""}`}</div>}
                   </button>
                   <div className="flex gap-1 flex-shrink-0">
@@ -1638,8 +1657,8 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       <Glass className="p-4 space-y-3">
         <div className="font-semibold text-sm flex items-center gap-2"><Trash2 size={14} className="text-red-400" />Pricing & Scheduling</div>
         <div className="grid sm:grid-cols-2 gap-3">
-          <div><label className="text-xs text-white/60 mb-1 block">Cost per can</label><GInput type="number" step="0.5" value={(settings as any)?.trashCanCostPerCan ?? 5} onChange={(e: any) => setSettings((s: any) => ({ ...s, trashCanCostPerCan: Number(e.target.value) || 0 }))} className="!text-xs" /></div>
-          <div><label className="text-xs text-white/60 mb-1 block">Estimated minutes per can</label><GInput type="number" value={(settings as any)?.trashCanMinutesPerCan ?? 5} onChange={(e: any) => setSettings((s: any) => ({ ...s, trashCanMinutesPerCan: Number(e.target.value) || 0 }))} className="!text-xs" /></div>
+          <div><label className="text-xs text-white/60 mb-1 block">Cost per can</label><DraftNumberInput step="0.5" min={0} fallback={5} value={(settings as any)?.trashCanCostPerCan ?? 5} onCommit={n => setSettings((s: any) => ({ ...s, trashCanCostPerCan: n }))} className="!text-xs" /></div>
+          <div><label className="text-xs text-white/60 mb-1 block">Estimated minutes per can</label><DraftNumberInput min={0} fallback={5} value={(settings as any)?.trashCanMinutesPerCan ?? 5} onCommit={n => setSettings((s: any) => ({ ...s, trashCanMinutesPerCan: n }))} className="!text-xs" /></div>
           <div>
             <label className="text-xs text-white/60 mb-1 block">Default frequency</label>
             <GSel value={(settings as any)?.trashCanDefaultFrequency || "weekly"} onChange={(e: any) => setSettings((s: any) => ({ ...s, trashCanDefaultFrequency: e.target.value }))} className="!text-xs">
@@ -1647,7 +1666,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
             </GSel>
           </div>
           <div><label className="text-xs text-white/60 mb-1 block">Inconvenience fee name</label><GInput value={(settings as any)?.trashCanInconvenienceFeeName || "Cans Not Out Fee"} onChange={(e: any) => setSettings((s: any) => ({ ...s, trashCanInconvenienceFeeName: e.target.value }))} className="!text-xs" /></div>
-          <div><label className="text-xs text-white/60 mb-1 block">Inconvenience fee amount</label><GInput type="number" step="0.5" value={(settings as any)?.trashCanInconvenienceFeeAmount ?? 15} onChange={(e: any) => setSettings((s: any) => ({ ...s, trashCanInconvenienceFeeAmount: Number(e.target.value) || 0 }))} className="!text-xs" /></div>
+          <div><label className="text-xs text-white/60 mb-1 block">Inconvenience fee amount</label><DraftNumberInput step="0.5" min={0} fallback={15} value={(settings as any)?.trashCanInconvenienceFeeAmount ?? 15} onCommit={n => setSettings((s: any) => ({ ...s, trashCanInconvenienceFeeAmount: n }))} className="!text-xs" /></div>
           <div className="sm:col-span-2"><label className="text-xs text-white/60 mb-1 block">Route start address <span className="text-white/30">(your shop or home — routes start nearest here)</span></label><GInput value={(settings as any)?.routeStartAddress ?? ""} placeholder={(settings as any)?.companyAddress || "123 Main St, York PA"} onChange={(e: any) => setSettings((s: any) => ({ ...s, routeStartAddress: e.target.value }))} className="!text-xs" data-route-start /></div>
           <div className="sm:col-span-2 rounded-xl border border-white/10 bg-white/[0.03] p-2.5 space-y-2">
             <label className="flex items-center gap-2 cursor-pointer select-none">
@@ -1670,7 +1689,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
               }}>Add sales tax to {untaxed.length} current job{untaxed.length !== 1 ? "s" : ""}</GBtn>;
             })()}
           </div>
-          <div><label className="text-xs text-white/60 mb-1 block">Route lunch break (minutes) <span className="text-white/30">(0 = none)</span></label><GInput type="number" value={(settings as any)?.routeLunchMinutes ?? 30} onChange={(e: any) => setSettings((s: any) => ({ ...s, routeLunchMinutes: Number(e.target.value) || 0 }))} className="!text-xs" /></div>
+          <div><label className="text-xs text-white/60 mb-1 block">Route lunch break (minutes) <span className="text-white/30">(0 = none)</span></label><DraftNumberInput min={0} fallback={0} value={(settings as any)?.routeLunchMinutes ?? 30} onCommit={n => setSettings((s: any) => ({ ...s, routeLunchMinutes: n }))} className="!text-xs" /></div>
         </div>
         <div className="pt-2 border-t border-white/10">
           <label className="text-xs text-white/60 mb-1 block">Public signup link — customers enter can count, see price, choose schedule, put a card on file</label>
@@ -1876,6 +1895,13 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                     <GInput type="date" value={editForm.scheduledDate} onChange={(e: any) => setEditForm(f => ({ ...f, scheduledDate: e.target.value, pickDate: true }))} className="!text-xs w-full" />
                   </div>
                   )}
+                  <div data-crew-note-field>
+                    <label className="text-xs text-white/60 mb-1 block">📝 Note for the crew <span className="text-white/30">(shows on the route)</span></label>
+                    <textarea rows={2} maxLength={300} value={editForm.crewNote} data-edit-crew-note
+                      onChange={(e: any) => setEditForm(f => ({ ...f, crewNote: e.target.value }))}
+                      placeholder="e.g. Cans are behind the house"
+                      className="w-full rounded-xl bg-black/40 border border-white/15 px-3 py-2 text-xs text-white placeholder-white/30 resize-none focus:outline-none focus:border-red-500/60" />
+                  </div>
                   {/* BUG FIX (owner report) — "it doesn't let me delete that
                       one and do two cans": the box turned an empty value back
                       into 1 on every keystroke, so the 1 could never be

@@ -39,6 +39,7 @@ import { usePersistentRaw } from "../../hooks/usePersistentRaw";
 import { Glass } from "../ui/Glass";
 import { GBtn } from "../ui/GBtn";
 import { GInput } from "../ui/GInput";
+import { DraftNumberInput } from "../ui/DraftNumberInput";
 import { GDate } from "../ui/GDate";
 import { WorkOrderTypesEditor } from "../ui/WorkOrderFields";
 import { GSel } from "../ui/GSel";
@@ -1135,7 +1136,7 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
               <div className="text-[10px] text-white/30 mt-1">Below this rating, the customer never sees a Google prompt — instead they're asked two private follow-up questions and get a simple thank-you.</div>
             </div>
             <div><label className="text-xs text-white/60 mb-1 block flex items-center gap-1"><Star size={10} />Google Place ID <span className="text-white/30 font-normal">(fallback if no review link above)</span></label><GInput value={f.googlePlaceId || ""} onChange={e => setF({ ...f, googlePlaceId: e.target.value })} placeholder="ChIJ..." className="!text-xs" /><div className="text-[10px] text-white/30 mt-1">Find at <a href="https://developers.google.com/maps/documentation/places/web-service/place-id" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:underline">developers.google.com/maps/…/place-id</a></div></div>
-            <div><label className="text-xs text-white/60 mb-1 block flex items-center gap-1"><Clock size={10} />Max Lunch Break <span className="text-white/30 font-normal">(minutes)</span></label><GInput type="number" value={f.maxLunchMinutes ?? 30} onChange={e => setF({ ...f, maxLunchMinutes: Number(e.target.value) || 0 })} placeholder="30" className="!text-xs" /><div className="text-[10px] text-white/30 mt-1">Crew lunch breaks longer than this are flagged on the job</div></div>
+            <div><label className="text-xs text-white/60 mb-1 block flex items-center gap-1"><Clock size={10} />Max Lunch Break <span className="text-white/30 font-normal">(minutes)</span></label><DraftNumberInput min={0} fallback={30} value={f.maxLunchMinutes ?? 30} onCommit={n => setF((p: any) => ({ ...p, maxLunchMinutes: n }))} placeholder="30" className="!text-xs" /><div className="text-[10px] text-white/30 mt-1">Crew lunch breaks longer than this are flagged on the job</div></div>
             {/* FEATURE (round 13, item 12) — Testing Mode master switch. With
                 this on, any customer flagged "Test Client" (checkbox on
                 CustomerModal) never receives a real SMS/email/automation —
@@ -1163,7 +1164,7 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
               <div className="flex-1 min-w-0 pr-3"><div className="text-sm font-medium">Auto-track mileage via GPS</div><div className="text-[10px] text-white/50">Estimates miles driven between clock-in and clock-out on the employee's device; they review/edit before submitting</div></div>
               <button onClick={() => setF({ ...f, autoMileageTrackingEnabled: f.autoMileageTrackingEnabled === false ? true : false })} className={"transition " + (f.autoMileageTrackingEnabled !== false ? "text-red-400" : "text-white/30")}>{f.autoMileageTrackingEnabled !== false ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}</button>
             </div>
-            <div><label className="text-xs text-white/60 mb-1 block flex items-center gap-1"><Truck size={10} />Default Travel Buffer <span className="text-white/30 font-normal">(minutes between jobs)</span></label><GInput type="number" min="0" step="5" value={f.defaultBufferMinutes ?? 30} onChange={e => setF({ ...f, defaultBufferMinutes: Number(e.target.value) || 0 })} placeholder="30" className="!text-xs" /><div className="text-[10px] text-white/30 mt-1">Jobs scheduled the same day get flagged on the Calendar if there isn't this much time between them</div></div>
+            <div><label className="text-xs text-white/60 mb-1 block flex items-center gap-1"><Truck size={10} />Default Travel Buffer <span className="text-white/30 font-normal">(minutes between jobs)</span></label><DraftNumberInput min={0} step="5" fallback={30} value={f.defaultBufferMinutes ?? 30} onCommit={n => setF((p: any) => ({ ...p, defaultBufferMinutes: n }))} placeholder="30" className="!text-xs" /><div className="text-[10px] text-white/30 mt-1">Jobs scheduled the same day get flagged on the Calendar if there isn't this much time between them</div></div>
             {/* FEATURE — moved to a real multi-version template library
                 (Settings → Legal), so both residential and commercial Terms
                 of Service can have several saved drafts, not just one field
@@ -2781,7 +2782,7 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
               {!!f.mediaRetentionDays && (
                 <div className="flex items-center gap-2 text-xs pt-1">
                   <span className="text-white/60">Delete after</span>
-                  <GInput type="number" min="1" step="1" value={f.mediaRetentionDays} onChange={e => setF({ ...f, mediaRetentionDays: Math.max(1, Number(e.target.value) || 30) })} className="!w-20 !text-xs" />
+                  <DraftNumberInput min={1} step="1" fallback={30} value={f.mediaRetentionDays} onCommit={n => setF((p: any) => ({ ...p, mediaRetentionDays: Math.round(n) }))} className="!w-20 !text-xs" />
                   <span className="text-white/60">days</span>
                 </div>
               )}

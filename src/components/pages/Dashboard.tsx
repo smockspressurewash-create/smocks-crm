@@ -1532,7 +1532,11 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
                     <button key={j.id} onClick={() => setOwnerDetailId(j.id)} className={"w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[11px] text-left " + (current ? "bg-green-950/30 border border-green-700/40" : "border border-transparent hover:bg-white/5") + (done ? " opacity-50" : "")}>
                       {done ? <CheckCircle size={12} className="text-green-400 flex-shrink-0" /> : <span className={"w-3 text-center flex-shrink-0 " + (current ? "text-green-300" : "text-white/40")}>{i + 1}</span>}
                       <span className="w-14 flex-shrink-0 text-white/50">{clock12(j.scheduledTime)}</span>
-                      <span className="flex-1 truncate">{j.serviceCategory === "trash_can" ? "🗑 " : "🧽 "}{c ? `${c.firstName} ${c.lastName}` : j.address}</span>
+                      <span className="flex-1 min-w-0">
+                        <span className="block truncate">{j.serviceCategory === "trash_can" ? "🗑 " : "🧽 "}{c ? `${c.firstName} ${c.lastName}` : j.address}</span>
+                        {/* Crew note set on the Trash Cans page (Will, 2026-12-04). */}
+                        {j.serviceCategory === "trash_can" && c?.notes && <span className="block truncate text-[10px] text-yellow-200/90" data-crew-note>📝 {c.notes}</span>}
+                      </span>
                       {current && <span className="text-[9px] text-green-300 flex-shrink-0">{j.arrivedAt ? "Here" : "Next"}</span>}
                     </button>
                   );
@@ -1561,7 +1565,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               {(ownerActiveJob as any).serviceCategory !== "trash_can" && (ownerActiveCustomer as any)?.gateCode && <div className="text-yellow-200/80">Gate code: {(ownerActiveCustomer as any).gateCode}</div>}
               {(ownerActiveJob as any).serviceCategory !== "trash_can" && (ownerActiveCustomer as any)?.hasDog && <div className="text-yellow-200/80">Dog on property{(ownerActiveCustomer as any).dogName ? `: ${(ownerActiveCustomer as any).dogName}` : ""}</div>}
               {ownerActiveJob.notes && <div className="text-white/60 whitespace-pre-wrap"><span className="text-white/40">Job notes:</span> {ownerActiveJob.notes}</div>}
-              {(ownerActiveCustomer as any)?.notes && <div className="text-white/60 whitespace-pre-wrap"><span className="text-white/40">Customer notes:</span> {(ownerActiveCustomer as any).notes}</div>}
+              {(ownerActiveCustomer as any)?.notes && ((ownerActiveJob as any).serviceCategory === "trash_can"
+                ? <div className="text-yellow-100 whitespace-pre-wrap font-medium rounded-lg bg-yellow-950/40 border border-yellow-700/40 px-2 py-1" data-crew-note>📝 {(ownerActiveCustomer as any).notes}</div>
+                : <div className="text-white/60 whitespace-pre-wrap"><span className="text-white/40">Customer notes:</span> {(ownerActiveCustomer as any).notes}</div>)}
               {(ownerActiveJob.tags || []).includes("Problem") && <div className="text-red-300">⚠️ A problem was reported on this job</div>}
             </div>
             {ownerActiveJobProg && (

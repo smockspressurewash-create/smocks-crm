@@ -25,6 +25,7 @@ import { logSmsToInbox } from "./_lib/inboxLog";
 import { twilioAccountSid } from "./_lib/twilioAccount";
 import { getOwnerSecrets } from "./_lib/ownerSecrets";
 import { toE164 } from "./_lib/bulkTextSend";
+import { automationReaches } from "../../src/lib/automationAudience";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 
@@ -466,8 +467,9 @@ const runForOwner = async (ownerId: string, serviceRoleKey: string, env: Record<
       for (const cand of spec.getCandidates()) {
         if (dir.channel === "sms" && cand.customer.smsOptOut) continue;
         // Trash can stops only when the automation is switched on for them.
-        if (cand.job?.serviceCategory === "trash_can" && !auto.includeTrashCans) continue;
-        if (auto.onlyTrashCans && cand.job?.serviceCategory !== "trash_can") continue;
+        // Same audience rule as the in-app engine (src/lib/automationAudience.ts):
+        // a "trash can customers only" workflow never reaches a cleaning customer.
+        if (!automationReaches(auto, cand, jobs)) continue;
         // Testing Mode: never message a customer marked Test Client — same
         // rule the app's own send path (lib/messaging.ts) follows.
         if (settings.testModeEnabled && cand.customer.isTestClient) continue;

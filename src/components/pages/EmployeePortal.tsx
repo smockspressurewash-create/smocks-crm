@@ -30,7 +30,7 @@ import { PushOptInPrompt } from "../ui/PushOptInPrompt";
 import { sendPushNotification } from "../../lib/push";
 import { SopModal } from "../ui/SopModal";
 import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethods } from "../../lib/stripe";
-import { cansNotOut, cansNotOutDone } from "../../lib/cansNotOut";
+import { cansNotOut, cansNotOutDone, cansNotOutFee } from "../../lib/cansNotOut";
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
 import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
 import { autoChargeEligible, chargeOnFinish } from "../../lib/autoCharge";
@@ -1752,7 +1752,8 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   const chargeCansFee = async () => {
     if (!customer) return;
     const feeName = (settings as any)?.trashCanInconvenienceFeeName || "Cans Not Out Fee";
-    const feeAmount = Number((settings as any)?.trashCanInconvenienceFeeAmount) || 15;
+    // Fee + trash-can sales tax (lib/cansNotOut.ts), same as the stop-screen button.
+    const feeAmount = cansNotOutFee(settings).total;
     if (!confirm(`Charge ${customer.firstName} ${fmt(feeAmount)} for "${feeName}" (cans not out)?`)) return;
     setChargingFee(true);
     // FEATURE (round 15) — this used to just SET the "charged"
@@ -2516,9 +2517,11 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
         {customer?.phone && <a href={"tel:" + customer.phone} className={factChip + " text-blue-300 flex items-center gap-1"}><Phone size={12} />{customer.phone}</a>}
       </div>
       {(job.notes || (customer as any)?.notes || job.internalNotes) && (
-        <div className="rounded-2xl bg-white/5 border border-white/10 p-3 space-y-1.5 text-[13px] text-white/80 break-words" data-trash-notes>
+        <div className={"rounded-2xl p-3 space-y-1.5 text-[13px] text-white/80 break-words border " + ((customer as any)?.notes ? "bg-yellow-950/30 border-yellow-700/40" : "bg-white/5 border-white/10")} data-trash-notes>
           {job.notes && <div className="whitespace-pre-wrap"><span className="text-white/40">Job notes: </span>{job.notes}</div>}
-          {(customer as any)?.notes && <div className="whitespace-pre-wrap"><span className="text-white/40">Customer notes: </span>{(customer as any).notes}</div>}
+          {/* The crew note set on the Trash Cans page (Will, 2026-12-04:
+              "cans behind the house") — shown first and big on the stop. */}
+          {(customer as any)?.notes && <div className="whitespace-pre-wrap text-yellow-100 font-medium text-sm" data-crew-note>📝 {(customer as any).notes}</div>}
           {job.internalNotes && <div className="whitespace-pre-wrap"><span className="text-white/40">Site notes: </span>{job.internalNotes}</div>}
         </div>
       )}
@@ -7088,6 +7091,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
               {(job.status || "").replace("_", " ")}
             </div>
           </div>
+          {(job as any).serviceCategory === "trash_can" && (customer as any)?.notes && <div className="text-xs text-yellow-200 mb-1 line-clamp-2 break-words" data-crew-note>📝 {(customer as any).notes}</div>}
           <div className="text-xs text-white/40">
             {job.scheduledDate}{job.scheduledTime ? " · " + job.scheduledTime : ""}
             {job.duration ? <span className="ml-2 text-white/50">{formatEstDuration(job.duration)}</span> : null}
