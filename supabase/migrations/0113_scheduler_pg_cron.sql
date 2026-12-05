@@ -49,7 +49,9 @@
 -- each, so each 5-minute run can send about twice as many. Until this file is
 -- run the app falls back to one request per copy.
 
-create extension if not exists pg_cron with schema extensions;
+-- pg_cron must live in its own default schema (pg_catalog); naming another
+-- schema fails with "must be installed in schema pg_catalog".
+create extension if not exists pg_cron;
 create extension if not exists pg_net with schema extensions;
 
 -- Calls one app endpoint. Reads the URL and key from Vault at call time, so
