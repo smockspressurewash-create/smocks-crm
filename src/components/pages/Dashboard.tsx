@@ -95,6 +95,7 @@ import { PageFade } from "../ui/PageFade";
 import { TimeframeSelector } from "../ui/TimeframeSelector";
 import { AddressAutocomplete } from "../ui/AddressAutocomplete";
 import { InvoicePreviewModal } from "../ui/InvoicePreviewModal";
+import { MarkJobPaidPicker } from "../ui/MarkJobPaidPicker";
 import { BeforeAfterSlider } from "../ui/BeforeAfterSlider";
 import { CustomerModal } from "../ui/CustomerModal";
 import { CustomerDetail } from "../ui/CustomerDetail";
@@ -159,6 +160,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // the page, closing and reopening the site." Plain useState reset to
   // false on every remount (any navigation away from Dashboard unmounts
   // this component); persisting to localStorage survives all three.
+  const [markPaidJob, setMarkPaidJob] = useState<any>(null);
   const [needsInvoiceCollapsed, setNeedsInvoiceCollapsed] = useState(() => {
     try { return localStorage.getItem("smocks.dashboardInvoicesCollapsed") === "1"; } catch { return false; }
   });
@@ -2021,8 +2023,9 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
                           <div className="text-xs text-white/40">{j.address} · {fmt(jobPriceWithTax(j, settings).total)}{jobPriceWithTax(j, settings).tax > 0 ? " incl. tax" : ""}</div>
                         </div>
                         <div className="flex gap-1.5 flex-shrink-0">
-                          <button onClick={() => { setJobs((prev: any[]) => prev.map(x => x.id === j.id ? { ...x, invoiceSentAt: today(), paymentType: x.paymentType || "Invoice" } : x)); toast?.("Marked as sent (outside the CRM)", "green"); }} title="Already sent this invoice outside the CRM" className="px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/50 hover:text-white text-xs transition">
-                            Mark Sent
+                          {/* Will (2026-12-05): "Mark Sent" became "Mark paid" — pick how they paid, a receipt goes out. */}
+                          <button onClick={() => setMarkPaidJob(j)} title="They already paid — pick how, and a receipt is sent" data-mark-paid className="px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/70 hover:text-white text-xs transition">
+                            Mark Paid
                           </button>
                           <GBtn onClick={() => setPreviewInvoiceJob(j)} disabled={sendingDashInvoiceId === j.id} className="!text-xs !py-1.5">
                             {sendingDashInvoiceId === j.id ? "Sending…" : "Send Invoice"}
@@ -2040,6 +2043,18 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           </Glass>
         );
       })()}
+
+      {markPaidJob && (
+        <MarkJobPaidPicker
+          job={markPaidJob}
+          customer={customers.find((c: any) => c.id === markPaidJob.customerId)}
+          settings={settings}
+          ownerId={ownerId}
+          saveJob={(id, patch) => ownerUpdateJob(id, patch)}
+          toast={toast}
+          onClose={() => setMarkPaidJob(null)}
+        />
+      )}
 
       {/* End-of-day summary — auto-generated from today's job/crew activity.
           Recomputed on every render from live props, so it updates the moment

@@ -1,5 +1,5 @@
 // auto-extracted from Crew Boss OS monolith
-import { jobTaxSplit, taxOf } from "../../lib/jobWrite";
+import { jobTaxSplit, taxOf, tolerantJobWrite } from "../../lib/jobWrite";
 import { SalesTaxControl, defaultTaxRate, defaultTaxOn } from "../ui/SalesTaxControl";
 import { jobPriceWithTax } from "../../lib/salesTax";
 import { InvoiceTaxCatchUp } from "../ui/InvoiceTaxCatchUp";
@@ -48,6 +48,7 @@ import { CustomerPicker } from "../ui/CustomerPicker";
 import { GTxt } from "../ui/GTxt";
 import { Modal } from "../ui/Modal";
 import { InvoicePreviewModal } from "../ui/InvoicePreviewModal";
+import { MarkJobPaidPicker } from "../ui/MarkJobPaidPicker";
 import { StripePaymentModal } from "../ui/StripePaymentModal";
 import { createCheckoutSession, retrieveCheckoutSession, refundPaymentIntent, sendPaymentReceipt } from "../../lib/stripe";
 import { refundSquarePayment } from "../../lib/square";
@@ -133,6 +134,15 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
       .catch((e: any) => { console.error("[MarkSent] job patch threw:", e?.message); toast?.("Marked locally, but failed to sync — " + (e?.message || "unknown error"), "red"); });
   };
 
+  // Will (2026-12-05): mark a finished job paid by hand (lib/markJobPaid.ts).
+  const [markPaidJob, setMarkPaidJob] = useState<any>(null);
+  const saveJobPaid = async (jobId: string, patch: any): Promise<any> => {
+    const r: any = await tolerantJobWrite(patch, row => (supabase as any).from("jobs").update(row).eq("id", jobId).select("id"));
+    if (r?.error) { console.error("[MarkPaid] job patch failed:", r.error.message); return r; }
+    if (!Array.isArray(r?.data) || r.data.length === 0) { console.error("[MarkPaid] job patch matched 0 rows"); return { error: new Error("the server didn't confirm the change") }; }
+    setJobs((prev: any[]) => prev.map(j => j.id === jobId ? { ...j, ...patch } : j));
+    return r;
+  };
   const [previewInvoiceJob, setPreviewInvoiceJob] = useState<any>(null);
   const sendInvoiceForJob = async (job: any, subject: string, bodyHtml: string) => {
     console.log("[SendInvoice] sendInvoiceForJob called — job:", job.id, "customer:", job.customerId);
@@ -746,8 +756,9 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                     <div className="text-xs text-white/40">{j.address} · {fmt(jobPriceWithTax(j, settings).total)}{jobPriceWithTax(j, settings).tax > 0 ? " incl. tax" : ""} · completed {j.completedAt ? new Date(j.completedAt).toLocaleDateString() : j.scheduledDate}</div>
                   </div>
                   <div className="flex gap-1.5 flex-shrink-0">
-                    <button onClick={() => markInvoiceSentManually(j)} title="Already sent this invoice outside the CRM (text, paper, etc.)" className="px-2.5 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/50 hover:text-white text-xs transition">
-                      Mark as Sent
+                    {/* Will (2026-12-05): "Mark as Sent" became "Mark paid" — pick how they paid, a receipt goes out. */}
+                    <button onClick={() => setMarkPaidJob(j)} title="They already paid — pick how, and a receipt is sent" data-mark-paid className="px-2.5 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/70 hover:text-white text-xs transition">
+                      Mark Paid
                     </button>
                     <GBtn onClick={() => setPreviewInvoiceJob(j)} disabled={sendingJobInvoiceId === j.id} className="!text-xs !py-1.5">
                       {sendingJobInvoiceId === j.id ? "Sending…" : <><Send size={11} className="inline mr-1" />Send Invoice</>}
@@ -1183,6 +1194,18 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
             </div>
           </div>
         </div>
+      )}
+
+      {markPaidJob && (
+        <MarkJobPaidPicker
+          job={markPaidJob}
+          customer={customers.find((c: any) => c.id === markPaidJob.customerId)}
+          settings={settings}
+          ownerId={ownerId}
+          saveJob={saveJobPaid}
+          toast={toast}
+          onClose={() => setMarkPaidJob(null)}
+        />
       )}
 
       <InvoicePreviewModal
