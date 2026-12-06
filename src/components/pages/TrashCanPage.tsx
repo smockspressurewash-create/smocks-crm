@@ -874,6 +874,32 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     // stops left "in progress" (started or finished, never closed); those
     // were moved to next week too, as extra visits. Only visits still to
     // come move now (lib/trashVisits.ts liveTrashRows).
+    // BUG FIX (Will, 2026-12-05: "I changed the price for somebody in their
+    // trashcan file, but it didn't update it on the dashboard side") — the
+    // edit only re-priced the visit it opened (the customer's next one). A
+    // finished visit waiting on payment (the dashboard's "Needs invoice sent"
+    // row, the one he marks paid) kept the old amount, and so did any other
+    // visit still to come. A new price now goes to the other visits to come,
+    // and, after a yes, to finished visits not paid or invoiced yet.
+    const pricePatch: any = { cansCount: patch.cansCount, amount: patch.amount, tax: patch.tax, taxRate: patch.taxRate, discounts: patch.discounts };
+    const priceChanged = Number((editingJob as any).amount) !== Number(patch.amount)
+      || (Number((editingJob as any).cansCount) || 1) !== patch.cansCount
+      || JSON.stringify((editingJob as any).discounts || []) !== JSON.stringify(patch.discounts || []);
+    let repriceFailed = 0, repriced = 0;
+    if (ok && priceChanged) {
+      // Putting a customer back on books a new visit and leaves the one opened
+      // untouched, so that one can be re-priced here too.
+      const editedId = reactivating && editingJob.status !== "cancelled" ? null : editingJob.id;
+      const sameCust = (x: any) => x.id !== editedId && x.customerId === editingJob.customerId;
+      const coming = liveTrashRows(trashJobs, today()).filter((x: any) => sameCust(x) && x.status === "scheduled" && !visitFinished(x) && !visitAttended(x));
+      const unpaidDone = trashJobs.filter((x: any) => sameCust(x) && x.status === "completed" && x.paymentStatus !== "Paid" && !x.invoiceSentAt);
+      const doUnpaid = unpaidDone.length > 0 && window.confirm(`Also change the price on ${unpaidDone.length} finished visit${unpaidDone.length !== 1 ? "s" : ""} for this customer that ${unpaidDone.length !== 1 ? "aren't" : "isn't"} paid yet? (${unpaidDone.map((x: any) => dayLabel(x.scheduledDate)).join(", ")})\n\nNew amount: ${fmt(chargedOf(patch))} a visit.`);
+      for (const other of [...coming, ...(doUnpaid ? unpaidDone : [])]) {
+        if (await patchJobs([other.id], pricePatch)) repriced++; else repriceFailed++;
+      }
+    }
+    if (repriceFailed) toast?.(`New price saved, but ${repriceFailed} other visit${repriceFailed !== 1 ? "s" : ""} kept the old price — try again`, "red");
+    else if (repriced) toast?.(`New price also put on ${repriced} other visit${repriced !== 1 ? "s" : ""} ✓`, "green");
     let othersFailed = 0;
     if (ok && dayPatch.scheduledDate) {
       for (const other of liveTrashRows(trashJobs, today()).filter(x => x.id !== editingJob.id && x.customerId === editingJob.customerId)) {
