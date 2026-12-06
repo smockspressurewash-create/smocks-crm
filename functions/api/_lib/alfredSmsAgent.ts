@@ -772,10 +772,10 @@ const TOOLS = [
   },
   {
     name: "mark_invoice_paid",
-    description: "Mark an existing invoice as paid — use for 'mark the Jones invoice paid, they paid cash/check/venmo' or similar. Does not process a card charge — for that, direct the owner to charge it in-app (Stripe/Square are not available as a text action for security).",
+    description: "Mark an existing invoice as paid — use for 'mark the Jones invoice paid, they paid cash/check/venmo' or similar. The customer automatically gets a payment receipt by text (or email) — report whether it went out from receiptSent. Does not process a card charge — for that, direct the owner to charge it in-app (Stripe/Square are not available as a text action for security).",
     input_schema: {
       type: "object",
-      properties: { invoiceId: { type: "string" }, customerName: { type: "string", description: "Alternative to invoiceId — marks that customer's most recent unpaid invoice" } },
+      properties: { invoiceId: { type: "string" }, customerName: { type: "string", description: "Alternative to invoiceId — marks that customer's most recent unpaid invoice" }, method: { type: "string", description: "How they paid: Cash, Check, Card, Venmo, Zelle or Other" } },
     },
   },
   {
@@ -2064,7 +2064,18 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
             body: JSON.stringify({ paymentStatus: "Paid" }),
           }).catch(() => {});
         }
-        return { success: true, invoiceId: inv.id, amount: inv.total, paidAt };
+        // Will (2026-12-05): marking paid sends the customer a receipt. The
+        // receipt endpoint looks up the invoice's own customer and amount.
+        let receipt: any = { receiptSent: false };
+        try {
+          const rr = await fetchWithTimeout(`${ctx.origin}/api/stripe-action`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "send_payment_receipt", invoiceId: inv.id, method: input.method || undefined }),
+          }, 20000);
+          const rj: any = await rr.json().catch(() => ({}));
+          receipt = rr.ok && rj?.success ? { receiptSent: true, receiptChannel: rj.channel === "email" ? "email" : "text" } : { receiptSent: false, receiptNote: "Receipt didn't send: " + (rj?.error || rr.status) };
+        } catch (e: any) { receipt = { receiptSent: false, receiptNote: "Receipt didn't send: " + (e?.message || "unknown error") }; }
+        return { success: true, invoiceId: inv.id, amount: inv.total, paidAt, ...receipt };
       }
       case "cancel_job": {
         const job = await findJob(ctx, { jobId: input.jobId, customerName: input.customerName });
@@ -3573,6 +3584,8 @@ CAMPAIGNS AND GOALS: create_campaign puts a draft/scheduled campaign in the CRM'
 WHOLE-CRM QUESTIONS: you can scan every customer at once — never say you can only check names the owner gives you. Duplicates → find_duplicate_customers. "Do I have anyone like…" → search_customers. "Who's missing info" → customers_missing_info. "Customers who / in / with …" → filter_customers. Text the count first, then the names (keep it short; offer to text the full list).
 
 PERSONAL VS. BUSINESS: while the owner is working through business (jobs, customers, quotes, scheduling), stay on it — don't drift into sleep, workouts, mood or personal reminders. get_accountability_summary is for check-ins, the morning briefing, reflections, or when they ask. Personal reminders ("remind me to call Mom Sunday at 6") use set_reminder like any reminder.
+
+PAYMENT RECEIPTS ARE AUTOMATIC: the customer gets a payment receipt by text (or email if no phone) every time a card is charged, a customer pays online, or a job/invoice is marked paid (the Mark paid button, or mark_invoice_paid). Never say there is no receipt automation or offer to build one.
 
 MONEY DOCUMENTS: when the owner sends a photo, screenshot or PDF of a receipt, bill, bank/card statement, revenue report or tax paperwork, call import_financial_document with its url — expenses land in Expenses, income in Budget, tax figures are remembered. Report what was imported (counts and totals). Spoken/typed expenses → log_expenses.
 
