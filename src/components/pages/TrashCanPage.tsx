@@ -882,15 +882,17 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     // visit still to come. A new price now goes to the other visits to come,
     // and, after a yes, to finished visits not paid or invoiced yet.
     const pricePatch: any = { cansCount: patch.cansCount, amount: patch.amount, tax: patch.tax, taxRate: patch.taxRate, discounts: patch.discounts };
-    const priceChanged = Number((editingJob as any).amount) !== Number(patch.amount)
-      || (Number((editingJob as any).cansCount) || 1) !== patch.cansCount
-      || JSON.stringify((editingJob as any).discounts || []) !== JSON.stringify(patch.discounts || []);
+    // Checked visit by visit, so saving again (price already right on the
+    // next visit) still fixes a finished visit left on the old price.
+    const priceDiffers = (x: any) => Number(x.amount) !== Number(patch.amount)
+      || (Number(x.cansCount) || 1) !== patch.cansCount
+      || JSON.stringify(x.discounts || []) !== JSON.stringify(patch.discounts || []);
     let repriceFailed = 0, repriced = 0;
-    if (ok && priceChanged) {
+    if (ok) {
       // Putting a customer back on books a new visit and leaves the one opened
       // untouched, so that one can be re-priced here too.
       const editedId = reactivating && editingJob.status !== "cancelled" ? null : editingJob.id;
-      const sameCust = (x: any) => x.id !== editedId && x.customerId === editingJob.customerId;
+      const sameCust = (x: any) => x.id !== editedId && x.customerId === editingJob.customerId && priceDiffers(x);
       const coming = liveTrashRows(trashJobs, today()).filter((x: any) => sameCust(x) && x.status === "scheduled" && !visitFinished(x) && !visitAttended(x));
       const unpaidDone = trashJobs.filter((x: any) => sameCust(x) && x.status === "completed" && x.paymentStatus !== "Paid" && !x.invoiceSentAt);
       const doUnpaid = unpaidDone.length > 0 && window.confirm(`Also change the price on ${unpaidDone.length} finished visit${unpaidDone.length !== 1 ? "s" : ""} for this customer that ${unpaidDone.length !== 1 ? "aren't" : "isn't"} paid yet? (${unpaidDone.map((x: any) => dayLabel(x.scheduledDate)).join(", ")})\n\nNew amount: ${fmt(chargedOf(patch))} a visit.`);
