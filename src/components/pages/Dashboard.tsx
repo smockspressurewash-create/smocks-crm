@@ -1009,26 +1009,36 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   // left alone. Nothing changed: the server's copy is shown instead
   // ("already"), or it's reported as not saved when the stop is still stuck
   // there (refused — CLAUDE.md's 0-row case).
+  // BUG FIX (owner report 2026-12-05: "Saved 0 of 4 — 4 didn't save"): the
+  // save also required the finish time to be empty (null) on the server,
+  // which missed stops whose finish time is saved as blank text, and one
+  // column the database doesn't have refused the whole save. Now only
+  // "still in progress" is required, any column the database lacks is left
+  // out (tolerantJobWrite), and the reason is shown when it still fails.
+  const stuckFailReason = useRef<string>("");
   const fixStuckStop = async (j: any, patch: Record<string, any>): Promise<"saved" | "already" | "failed"> => {
     // 20 s at most, so the buttons never stay on "Saving…" (CLAUDE.md).
-    const r: any = await withTimeout(trackJobWrite(j.id, (supabase as any).from("jobs").update(patch).eq("id", j.id).eq("status", "in_progress").is("completedAt", null).select("id")), 20000, "Fix stuck stop")
+    const r: any = await withTimeout(trackJobWrite(j.id, tolerantJobWrite(patch, x => (supabase as any).from("jobs").update(x).eq("id", j.id).eq("status", "in_progress").select("id"))), 20000, "Fix stuck stop")
       .catch((e: any) => ({ error: e }));
-    if (r?.error) return "failed";
+    if (r?.error) { stuckFailReason.current = String(r.error?.message || r.error || ""); console.warn("[StuckStops] save failed for", j.id, r.error); return "failed"; }
     if (Array.isArray(r?.data) && r.data.length > 0) {
       setJobs((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, ...patch } : x));
       return "saved";
     }
     const row = await fetchServerJob(j.id);
-    if (row && !(row.status === "in_progress" && !row.completedAt)) {
+    if (row && row.status !== "in_progress") {
       setJobs((prev: any[]) => prev.map((x: any) => x.id === j.id ? { ...x, ...row } : x));
       return "already";
     }
+    stuckFailReason.current = row ? "the server didn't accept the change" : "couldn't reach the server";
+    console.warn("[StuckStops] update matched 0 rows for", j.id, row);
     return "failed";
   };
   const fixStuckStops = async (how: "done" | "move") => {
     const list = [...ownerStuckStops];
     if (list.length === 0 || stuckBusy) return;
     setStuckBusy(true);
+    stuckFailReason.current = "";
     let ok = 0, already = 0;
     try {
       for (const j of list) {
@@ -1055,7 +1065,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
       const what = how === "done" ? `Marked ${ok} stop${ok !== 1 ? "s" : ""} done ✓` : `Moved ${ok} stop${ok !== 1 ? "s" : ""} to the next route day ✓`;
       const elsewhere = already > 0 ? ` ${already} ${already !== 1 ? "were" : "was"} already sorted out on another device.` : "";
       if (left === 0) toast?.(what + elsewhere, "green");
-      else toast?.(`Saved ${ok} of ${list.length}${elsewhere ? " —" + elsewhere : ""} — ${left} didn't save, try again (check your signal)`, "red");
+      else toast?.(`Saved ${ok} of ${list.length}${elsewhere ? " —" + elsewhere : ""} — ${left} didn't save${stuckFailReason.current ? " (" + stuckFailReason.current + ")" : ""}, try again`, "red");
     } finally { setStuckBusy(false); }
   };
   // The day's stops in order, for the route steps on My Work.

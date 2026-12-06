@@ -46,6 +46,7 @@ import { GTxt } from "./GTxt";
 import { Modal } from "./Modal";
 import { InvoicePreviewModal } from "./InvoicePreviewModal";
 import { StripePaymentModal } from "./StripePaymentModal";
+import { MarkJobPaidPicker } from "./MarkJobPaidPicker";
 import { Badge } from "./Badge";
 import { Stat } from "./Stat";
 import { PBar } from "./PBar";
@@ -229,6 +230,7 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
   // InvoicesPage.tsx's stripePayInvoice pattern (same StripePaymentModal
   // component/props) rather than building a second charge UI.
   const [chargeCardOpen, setChargeCardOpen] = useState(false);
+  const [markPaidOpen, setMarkPaidOpen] = useState(false);
   const [sendingReview, setSendingReview] = useState(false);
   const [showInvoicePreview, setShowInvoicePreview] = useState(false);
   const [commType, setCommType] = useState("note");
@@ -1656,10 +1658,11 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
                     <CreditCard size={11} className="inline mr-1" />Charge Card
                   </GBtn>
                 )}
-                <GSel value="" onChange={e => { if (e.target.value) updateJob(jobId, { paymentStatus: "Paid", paymentType: e.target.value as any, amountCollected: Number(job.amount) || 0 }); }} className="!text-xs !py-1.5 !w-28">
-                  <option value="" className="bg-black">Mark Paid…</option>
-                  {["Cash", "Check", "Card", "Zelle", "Venmo"].map(m => <option key={m} value={m} className="bg-black">{m}</option>)}
-                </GSel>
+                {/* Will (2026-12-05): a real "Mark Paid" button right next to Send Invoice (was a
+                    small dropdown) — pick how they paid, a receipt goes out (lib/markJobPaid.ts). */}
+                <button onClick={() => setMarkPaidOpen(true)} data-mark-paid className="px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/70 hover:text-white text-xs transition">
+                  Mark Paid
+                </button>
                 <GBtn onClick={sendInvoice} disabled={sendingInvoice} className="!text-xs !py-1.5">
                   {sendingInvoice ? "Sending…" : <><Send size={11} className="inline mr-1" />Send Invoice</>}
                 </GBtn>
@@ -2406,6 +2409,17 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
         onSuccess={chargeCardSuccess}
         disableLink
       />
+      {markPaidOpen && (
+        <MarkJobPaidPicker
+          job={job}
+          customer={c}
+          settings={settings}
+          ownerId={ownerId}
+          saveJob={(id, patch) => Promise.resolve(updateJob(id, patch))}
+          toast={toast}
+          onClose={() => setMarkPaidOpen(false)}
+        />
+      )}
     </Modal>
   );
 }
