@@ -625,6 +625,9 @@ export function App() {
   })());
 
   // ── Navigation ────────────────────────────────────────────────────────────
+  // Bumped when Inbox is tapped in the menu, so the Inbox goes back to the
+  // conversation list even if a conversation was already open.
+  const [inboxListKey, setInboxListKey] = useState(0);
   const [page, setPage] = useState(() => {
     // Restore page from URL hash on first load. The employee portal owns sub-paths
     // under its own route (#/portal/calendar, #/portal/jobs, etc.) for its tabs —
@@ -5935,7 +5938,7 @@ export function App() {
                   <button
                     key={item.id}
                     data-tour={"nav-" + item.id}
-                    onClick={() => { setPage(item.id); setSidebarOpen(false); }}
+                    onClick={() => { setPage(item.id); setSidebarOpen(false); if (item.id === "inbox") setInboxListKey(k => k + 1); }}
                     className={"w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm transition mb-0.5 " + (active ? "bg-gradient-to-r from-red-600/30 to-red-900/20 text-white border border-red-600/30" : "text-white/60 hover:text-white hover:bg-white/5")}
                   >
                     <Icon size={15} className={active ? "text-red-400" : ""} />
@@ -6238,7 +6241,7 @@ export function App() {
                 {page === "jobs"           && <JobsPage jobs={jobs} setJobs={setJobs} customers={customers} setCustomers={setCustomers} employees={employees} estimates={estimates} setEstimates={setEstimates} settings={settings} setSettings={setSettings} toast={toast} posts={socialPosts} setPosts={setSocialPosts} setTimeline={setTimeline} initialDetailId={openJobId} onInitialDetailIdConsumed={() => setOpenJobId(null)} onPortal={id => setPortalEstId(id)} ownerId={crmUserId} autoOpenNew={fabAutoOpenNew === "jobs"} onAutoOpenNewConsumed={() => setFabAutoOpenNew(null)} autoOpenNewWorkOrder={fabAutoOpenNew === "jobs-workorder"} onAutoOpenNewWorkOrderConsumed={() => setFabAutoOpenNew(null)} highlightId={alfredHighlight?.type === "job" ? alfredHighlight.id : null} pushUndo={pushUndo} markRecentlyDeleted={markRecentlyDeleted} unmarkRecentlyDeleted={unmarkRecentlyDeleted} services={services} />}
                 {page === "pipeline"       && <PipelinePage jobs={jobs} setJobs={setJobs} customers={customers} toast={toast} />}
                 {page === "calendar"       && <CalendarPage jobs={jobs} setJobs={setJobs} customers={customers} employees={employees} toast={toast} settings={settings} setSettings={setSettings} ownerId={crmUserId} posts={socialPosts} setPosts={setSocialPosts} />}
-                {page === "inbox"          && (managerBlocked("inbox") ? <RestrictedNotice label="the Inbox" /> : <InboxPage threads={inboxThreads} setThreads={setInboxThreads} customers={customers} setCustomers={setCustomers} setJobs={setJobs} jobs={jobs} estimates={estimates} employees={employees} settings={settings} toast={toast} ownerId={crmUserId} onNav={setPage} onViewCustomerInCrm={(id: string) => { setAlfredHighlight({ type: "customer", id }); setPage("customers"); }} />)}
+                {page === "inbox"          && (managerBlocked("inbox") ? <RestrictedNotice label="the Inbox" /> : <InboxPage listKey={inboxListKey} threads={inboxThreads} setThreads={setInboxThreads} customers={customers} setCustomers={setCustomers} setJobs={setJobs} jobs={jobs} estimates={estimates} employees={employees} settings={settings} toast={toast} ownerId={crmUserId} onNav={setPage} onViewCustomerInCrm={(id: string) => { setAlfredHighlight({ type: "customer", id }); setPage("customers"); }} />)}
                 {page === "campaigns"      && (planBlocked("campaigns") ? <PlanRestrictedNotice label="Campaign Blasts" feature="campaigns" /> : <CampaignsPage campaigns={campaigns} setCampaigns={setCampaigns} setCustomers={setCustomers} customers={customers} estimates={estimates} jobs={jobs} settings={settings} setSettings={setSettings} inboxThreads={inboxThreads} setInboxThreads={setInboxThreads} automations={automations} setAutomations={setAutomations} toast={toast} />)}
                 {page === "reviews"        && <ReviewsPage reviews={reviews} setReviews={setReviews} jobs={jobs} customers={customers} toast={toast} negativeAlerts={negativeAlerts} setNegativeAlerts={setNegativeAlerts} settings={settings} setSettings={setSettings} />}
                 {page === "automations"    && <AutomationsPage automations={automations} setAutomations={setAutomations} jobs={jobs} customers={customers} estimates={estimates} settings={settings} setSettings={setSettings} toast={toast} />}

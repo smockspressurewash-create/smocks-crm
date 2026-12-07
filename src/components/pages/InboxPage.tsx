@@ -128,9 +128,11 @@ let inboxCacheOwner = "";
 let inboxMaxUpdatedAt = "";
 let inboxLastFullAt = 0;
 
-export function InboxPage({ threads = [], setThreads, customers = [], setCustomers, setJobs, settings = {} as AppSettings, toast, ownerId = "", onNav, onViewCustomerInCrm, jobs = [], estimates = [], employees = [] }: { jobs?: any[]; estimates?: any[]; employees?: any[]; threads?: any[]; setThreads?: any; customers?: any[]; setCustomers?: any; setJobs?: any; settings?: AppSettings; toast?: any; ownerId?: string; onNav?: (page: string) => void; onViewCustomerInCrm?: (customerId: string) => void }) {
+export function InboxPage({ listKey = 0, threads = [], setThreads, customers = [], setCustomers, setJobs, settings = {} as AppSettings, toast, ownerId = "", onNav, onViewCustomerInCrm, jobs = [], estimates = [], employees = [] }: { listKey?: number; jobs?: any[]; estimates?: any[]; employees?: any[]; threads?: any[]; setThreads?: any; customers?: any[]; setCustomers?: any; setJobs?: any; settings?: AppSettings; toast?: any; ownerId?: string; onNav?: (page: string) => void; onViewCustomerInCrm?: (customerId: string) => void }) {
   // Opening the Inbox shows the conversation list; nothing opens until tapped.
   const [active, setActive] = useState<string | null>(null);
+  // Tapping Inbox in the menu while a conversation is open goes back to the list.
+  useEffect(() => { if (listKey) setActive(null); }, [listKey]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [search, setSearch] = useState("");
