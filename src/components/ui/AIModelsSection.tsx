@@ -30,6 +30,7 @@ import { createCalendarEvent, updateCalendarEvent, deleteCalendarEvent, fetchDri
 import { usePersistent } from "../../hooks/usePersistent";
 import { AlfredHealthPanel } from "./AlfredHealthPanel";
 import { ModelWatchPanel } from "./ModelWatchPanel";
+import { ClaudeConnectorPanel } from "./ClaudeConnectorPanel";
 import { usePersistentRaw } from "../../hooks/usePersistentRaw";
 import { Glass } from "./Glass";
 import { GBtn } from "./GBtn";
@@ -176,6 +177,7 @@ export function AIModelsSection({ f, setF, setSettings, modelStatus, setModelSta
         <div className="text-[11px] text-white/50 mt-1">Alfred can use multiple AI providers. Add API keys to enable each, and turn on failover to auto-switch when one hits its rate limit.</div>
       </div>
 
+      <ClaudeConnectorPanel toast={toast} />
       <AlfredHealthPanel toast={toast} />
       <ModelWatchPanel toast={toast} />
 

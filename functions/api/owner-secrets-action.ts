@@ -71,6 +71,48 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       return json({ success: true });
     }
 
+    // "Connect your Claude" (Settings → Alfred): one private link per owner
+    // that lets the owner's own Claude work the CRM (functions/api/mcp/[key].ts).
+    // Only the owner can make or see it — a manager could otherwise act as
+    // the owner from their own Claude. Only a hash is stored; the full link
+    // is returned once, when it's made.
+    if (action === "claude_connector_status" || action === "create_claude_connector" || action === "revoke_claude_connector") {
+      if (caller.role !== "owner") return json({ error: "Only the business owner can connect their Claude." }, 403);
+      const authHeaders = { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` };
+      const missingColumn = (t: string) => /claude_connector_key_hash/.test(t) && /column|schema cache/i.test(t);
+      const setupHint = "Run supabase/migrations/0114_claude_connector.sql in the Supabase SQL Editor first.";
+      if (action === "claude_connector_status") {
+        const r = await fetch(`${SUPABASE_URL}/rest/v1/owner_secrets?owner_id=eq.${encodeURIComponent(caller.ownerId)}&select=claude_connector_key_hash,claude_connector_created_at`, { headers: authHeaders });
+        const t = await r.text();
+        if (!r.ok) {
+          if (missingColumn(t)) return json({ connected: false, needsSetup: true, setupHint });
+          return json({ error: "Couldn't check: " + t.slice(0, 200) }, 500);
+        }
+        const row = (JSON.parse(t) || [])[0];
+        return json({ connected: !!row?.claude_connector_key_hash, createdAt: row?.claude_connector_created_at || null });
+      }
+      let key = "";
+      let hash: string | null = null;
+      if (action === "create_claude_connector") {
+        const bytes = crypto.getRandomValues(new Uint8Array(32));
+        key = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+        hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+      }
+      const saveRes = await fetch(`${SUPABASE_URL}/rest/v1/owner_secrets`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify({ owner_id: caller.ownerId, updated_at: new Date().toISOString(), claude_connector_key_hash: hash, claude_connector_created_at: hash ? new Date().toISOString() : null }),
+      });
+      if (!saveRes.ok) {
+        const t = await saveRes.text().catch(() => "");
+        return json({ error: missingColumn(t) ? setupHint : "Couldn't save: " + t.slice(0, 200) }, 500);
+      }
+      if (!hash) return json({ success: true, connected: false });
+      const origin = new URL(context.request.url).origin;
+      return json({ success: true, connected: true, url: `${origin}/api/mcp/${key}` });
+    }
+
     return json({ error: "Unknown action: " + action }, 400);
   } catch (e: any) {
     return json({ error: e?.message || "owner-secrets-action error" }, 500);

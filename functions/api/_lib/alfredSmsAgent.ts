@@ -3717,3 +3717,15 @@ CRITICAL — NEVER INVENT A CUSTOMER: only call create_customer with a name the 
   await saveThread(ctx, fromPhone, [...messages, { role: "assistant", content: finalText, ts: Date.now() }]);
   return finalText;
 };
+
+// ─── Shared with the Claude connector (functions/api/mcp/[key].ts) ─────────
+// The owner's own Claude (phone app, claude.ai, Claude Code) gets the same
+// business tools text-Alfred has, run through the same executeTool — so the
+// owner's capability switches and autonomy level apply there too.
+export type OwnerAgentCtx = Ctx;
+export const OWNER_AGENT_TOOLS = TOOLS;
+export const runOwnerAgentTool = (ctx: Ctx, name: string, input: Record<string, any>) => {
+  ctx.turnStartedAt = ctx.turnStartedAt ?? Date.now();
+  ctx.directSendsThisTurn = ctx.directSendsThisTurn ?? 0;
+  return executeTool(ctx, name, input);
+};
