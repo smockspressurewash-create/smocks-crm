@@ -1,4 +1,5 @@
 // auto-extracted from Crew Boss OS monolith
+import { estimateTermsFor } from "../../lib/legalTerms";
 import { SalesTaxControl, defaultTaxRate } from "./SalesTaxControl";
 import { ServiceMultiPicker } from "./ServiceMultiPicker";
 import React, { useState, useEffect, useRef, useCallback } from "react";
@@ -171,7 +172,7 @@ export function EstimateBuilder({ open, onClose, customers = [], services = [], 
       setRecurringFreq("monthly");
       setRecurringInterval(1);
       setRecurringWeekdays([]);
-      setTerms("Payment due upon completion. 3-day cancellation notice requested. Weather reschedules free of charge.");
+      setTerms(estimateTermsFor(settings));
       setNotes(initialDraft?.notes || "");
       setSavingTemplate(false);
       setTemplateName("");

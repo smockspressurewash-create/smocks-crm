@@ -42,6 +42,7 @@ import { recGet, recList, recPut, OWNER_RECORDS_MISSING } from "./ownerRecords";
 import { runBulkSendBatch, markDraftSending } from "./bulkTextSend";
 import { searchCustomers as auditSearch, findDuplicateCustomers, customersMissingInfo, filterCustomers } from "../../../src/lib/customerAudit";
 import { skipVisitPlan } from "../../../src/lib/skipVisit";
+import { SET_TERMS_TOOL, withTermsTemplate, nextTermsBody, estimateTermsFor } from "../../../src/lib/legalTerms";
 import { customerAgentConfig, resolveCustomerPerms } from "../../../src/lib/alfredCustomerPerms";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
@@ -419,7 +420,8 @@ const FIN_DOC_PROMPT = `You read a small business's financial document (receipt,
  "taxNotes": string (key figures from a tax document — form, year, totals, amounts owed/refunded — else ""),
  "summary": string (one short line)}
 A single receipt is ONE expense item for its total (not each product line). A statement is one item per transaction. Money coming in (deposits, sales, payouts) is income. Never invent numbers you can't read.`;
-const readFinancialDocument = async (ctx: Ctx, url: string, type: string, hint: string): Promise<any> => {
+const TERMS_DOC_PROMPT = `This is a business's terms & conditions document. Copy out its FULL text word for word, in reading order, keeping headings and numbered points on their own lines. Don't summarize, shorten, fix or add anything. Reply with JSON only: {"text": "<the full text>"}`;
+const readFinancialDocument = async (ctx: Ctx, url: string, type: string, hint: string, prompt: string = FIN_DOC_PROMPT, maxTokens = 4096): Promise<any> => {
   if (!/^https:\/\//.test(url)) return { error: "fileUrl must be the https url from the attached-file line." };
   const fileRes = await fetch(url).catch(() => null);
   if (!fileRes?.ok) return { error: "Couldn't download that file." };
@@ -430,24 +432,24 @@ const readFinancialDocument = async (ctx: Ctx, url: string, type: string, hint: 
   const b64 = btoa(bin);
   const isPdf = mime === "application/pdf";
   const keys = ctx.modelKeys || {};
-  const ask = `${FIN_DOC_PROMPT}${hint ? `\nThe owner said: "${hint}"` : ""}`;
+  const ask = `${prompt}${hint ? `\nThe owner said: "${hint}"` : ""}`;
   const parse = (t: string) => { const m = String(t || "").match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : null; };
   const tries: Array<() => Promise<any>> = [];
   if (keys.claude) tries.push(async () => {
     const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "Content-Type": "application/json", "x-api-key": keys.claude, "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: 4096, messages: [{ role: "user", content: [isPdf ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: b64 } } : { type: "image", source: { type: "base64", media_type: mime, data: b64 } }, { type: "text", text: ask }] }] }) });
+      body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: maxTokens, messages: [{ role: "user", content: [isPdf ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: b64 } } : { type: "image", source: { type: "base64", media_type: mime, data: b64 } }, { type: "text", text: ask }] }] }) });
     if (!r.ok) throw new Error("Claude " + r.status);
     const d: any = await r.json(); return parse(d.content?.find((b: any) => b.type === "text")?.text);
   });
   if (keys.gemini) tries.push(async () => {
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": keys.gemini },
-      body: JSON.stringify({ contents: [{ role: "user", parts: [{ inline_data: { mime_type: mime, data: b64 } }, { text: ask }] }], generationConfig: { maxOutputTokens: 4096 } }) });
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ inline_data: { mime_type: mime, data: b64 } }, { text: ask }] }], generationConfig: { maxOutputTokens: maxTokens } }) });
     if (!r.ok) throw new Error("Gemini " + r.status);
     const d: any = await r.json(); return parse(d.candidates?.[0]?.content?.parts?.map((p: any) => p.text || "").join(""));
   });
   if (keys.openai && !isPdf) tries.push(async () => {
     const r = await fetch("https://api.openai.com/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${keys.openai}` },
-      body: JSON.stringify({ model: "gpt-4o", max_tokens: 4096, messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:${mime};base64,${b64}` } }, { type: "text", text: ask }] }] }) });
+      body: JSON.stringify({ model: "gpt-4o", max_tokens: maxTokens, messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:${mime};base64,${b64}` } }, { type: "text", text: ask }] }] }) });
     if (!r.ok) throw new Error("OpenAI " + r.status);
     const d: any = await r.json(); return parse(d.choices?.[0]?.message?.content);
   });
@@ -607,6 +609,7 @@ const sendSms = async (ctx: Ctx, toPhone: string, bodyRaw: string, isOwnerReply 
 };
 
 const TOOLS = [
+  SET_TERMS_TOOL as any,
   {
     name: "get_business_stats",
     description: "Get a snapshot of current business stats: active jobs, pending estimates, revenue this month, jobs completed this month.",
@@ -1641,6 +1644,7 @@ const SMS_TOOL_CAPABILITY: Record<string, string> = {
   // Crew", so turning that off also stopped Will from saying yes/no to a
   // customer's reschedule over text. They're Will's own decision, not
   // Alfred acting on its own, so no capability switch blocks them.
+  set_terms_and_conditions: "create_quotes",
   create_estimate: "create_quotes", create_invoice: "create_quotes", mark_invoice_paid: "create_quotes", set_estimate_deposit: "create_quotes",
   send_estimate: "send_quotes", send_invoice: "send_quotes",
   notify_all_customers: "mass_messaging", prepare_bulk_text: "mass_messaging", send_bulk_text: "mass_messaging", set_birthday_offer: "mass_messaging",
@@ -2826,7 +2830,7 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
           // BUG FIX — quotes were created already "approved", so the customer's
           // Review & Sign was rejected server-side ("already approved").
           status: invoiced ? "approved" : "pending", createdAt: today(), validUntil: today(),
-          terms: "Payment due upon receipt.", notes: "", invoiced, ...(invoiced ? { invoicedAt: today() } : {}),
+          terms: estimateTermsFor((await sbGet(ctx, `app_settings?select=data${ownerScope(ctx)}&limit=1`).catch(() => []))?.[0]?.data), notes: "", invoiced, ...(invoiced ? { invoicedAt: today() } : {}),
         };
         const res = await sbWrite(ctx, "estimates", "POST", row);
         if (!res.ok) return { error: res.error };
@@ -3048,6 +3052,31 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         const todayStr = today();
         const isCurrentlyOut = todayStr >= vac.startDate && todayStr <= vac.endDate;
         return { success: true, active: true, isCurrentlyOut, ...vac };
+      }
+      case "set_terms_and_conditions": {
+        let body = String(input.body || "").trim();
+        // Over text, Alfred only gets the attached file's url, not its text:
+        // read it here (same document reader as money documents).
+        if (body.length < 20 && input.fileUrl) {
+          const doc = await readFinancialDocument(ctx, String(input.fileUrl), String(input.fileType || ""), "", TERMS_DOC_PROMPT, 16000);
+          if (doc?.error) return { error: doc.error };
+          body = String(doc?.text || "").trim();
+        }
+        if (body.length < 20) return { error: "The terms text is missing or too short. Pass the full text as body, or the attached file's url as fileUrl." };
+        const rows = await sbGet(ctx, `app_settings?select=owner_id,data${ownerScope(ctx)}&limit=1`);
+        const row = rows[0];
+        if (!row?.owner_id) return { error: "Couldn't find your settings to update." };
+        const appliesTo = input.appliesTo === "residential" || input.appliesTo === "commercial" ? input.appliesTo : "both";
+        const text = nextTermsBody(row.data, body, input.mode, appliesTo);
+        const patch = withTermsTemplate(row.data, { body: text, name: input.name, appliesTo, id: crypto.randomUUID(), now: new Date().toISOString() });
+        const res = await fetch(`${SUPABASE_URL}/rest/v1/app_settings?owner_id=eq.${encodeURIComponent(row.owner_id)}&select=owner_id`, {
+          method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=representation" },
+          body: JSON.stringify({ data: patch }),
+        });
+        if (!res.ok) return { error: "Couldn't save — " + (await res.text().catch(() => "")).slice(0, 200) };
+        const saved = await res.json().catch(() => []);
+        if (!Array.isArray(saved) || saved.length === 0) return { error: "Couldn't save — settings row didn't match." };
+        return { success: true, appliesTo, characters: text.length, note: "Saved as the live terms in Settings → Legal. Every new estimate includes them; estimates already sent keep their old terms. If the app is open on a phone, reopen Settings to see it." };
       }
       case "set_autonomy_level": {
         if (!input.level) return { error: "level required (manage_everything, ask_first, or hold_everything)" };
@@ -3584,6 +3613,10 @@ CAMPAIGNS AND GOALS: create_campaign puts a draft/scheduled campaign in the CRM'
 WHOLE-CRM QUESTIONS: you can scan every customer at once — never say you can only check names the owner gives you. Duplicates → find_duplicate_customers. "Do I have anyone like…" → search_customers. "Who's missing info" → customers_missing_info. "Customers who / in / with …" → filter_customers. Text the count first, then the names (keep it short; offer to text the full list).
 
 PERSONAL VS. BUSINESS: while the owner is working through business (jobs, customers, quotes, scheduling), stay on it — don't drift into sleep, workouts, mood or personal reminders. get_accountability_summary is for check-ins, the morning briefing, reflections, or when they ask. Personal reminders ("remind me to call Mom Sunday at 6") use set_reminder like any reminder.
+
+TERMS & CONDITIONS: "add this to my terms", "make this my terms and conditions", "put this on every estimate" (often with a PDF or photo of the terms) → read the whole attachment and call set_terms_and_conditions with its full text word for word. It becomes the live terms in Settings → Legal and goes on every new estimate customers sign. Never tell the owner to go do it in Settings themselves.
+
+CONNECT YOUR OWN CLAUDE: if the owner asks for an API key or a way to use their own Claude (phone app, claude.ai, Claude Code) with the CRM, there is no key to hand out. Tell them: Settings → Alfred → Connect your Claude → Make my link, then on claude.ai Settings → Connectors → Add custom connector, paste the link. Claude then gets the same tools you have.
 
 PAYMENT RECEIPTS ARE AUTOMATIC: the customer gets a payment receipt by text (or email if no phone) every time a card is charged, a customer pays online, or a job/invoice is marked paid (the Mark paid button, or mark_invoice_paid). Never say there is no receipt automation or offer to build one.
 
