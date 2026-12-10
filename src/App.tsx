@@ -23,7 +23,8 @@ import { IS_PREVIEW, LIVE_COCKPIT_URL } from "./lib/preview";
 import { saveCustomersTolerant } from "./lib/customerImport";
 import { fetchAllRows, deleteByIds } from "./lib/dbBulk";
 import { keepLocalJob, noteJobEdit } from "./lib/jobSync";
-import { isFinishedButOpen, repairFinishedStop } from "./lib/stopRepair";
+import { isFinishedButOpen, repairFinishedStop, bookNextVisitOn, laterTrashVisitOnServer } from "./lib/stopRepair";
+import { visitsMissingNext, nextVisitDate } from "./lib/trashVisits";
 import { useRoutePlacement } from "./hooks/useRoutePlacement";
 import { useJobOutbox } from "./hooks/useJobOutbox";
 import { rememberJobEvents, removeJobsFromGoogle, ensureJobsOnGoogle, reconcileGoogleCalendar } from "./lib/calendarSync";
@@ -3343,6 +3344,7 @@ export function App() {
   // tell "this device changed it" from "a refresh changed it".
   const jobsLastFetchedRef = useRef<Map<string, any>>(new Map());
   const repairedStopsRef = useRef<Set<string>>(new Set());
+  const missingNextSweptRef = useRef(false);
   const keepLocalEdit = (m: { last: Map<string, any>; hold: Map<string, number> }, row: any) => {
     const seen = m.last.get(row.id);
     if (seen && seen !== row) m.hold.set(row.id, Date.now() + 15000);
@@ -3438,6 +3440,20 @@ export function App() {
             if (repairedStopsRef.current.has(j.id)) continue;
             repairedStopsRef.current.add(j.id);
             repairFinishedStop(j, jobsRef.current, setJobs as any).catch(() => {});
+          }
+          // Repeating trash can customers whose last visit is done but who
+          // have nothing booked get their next visit (owner report
+          // 2026-12-10) — once per session, owner devices only.
+          if (!missingNextSweptRef.current) {
+            missingNextSweptRef.current = true;
+            const todayYmd = today();
+            (async () => {
+              for (const j of visitsMissingNext(normedJobs)) {
+                if ((await laterTrashVisitOnServer(j)) !== false) continue;
+                await bookNextVisitOn(j, nextVisitDate(j, todayYmd), jobsRef.current,
+                  row => setJobs((prev: any[]) => prev.some((x: any) => x.id === row.id) ? prev : [...prev, row])).catch(() => null);
+              }
+            })();
           }
         }
       }

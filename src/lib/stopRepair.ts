@@ -38,9 +38,17 @@ export const nextVisitRow = (j: any, nextDate: string): any => ({
 
 // Books the next visit of a finished repeating job unless it's already
 // booked (in this device's jobs or on the server). Never books twice.
-export async function bookNextVisit(j: any, localJobs: any[], addLocal?: (row: any) => void): Promise<{ result: "booked" | "exists" | "failed" | "not-repeating"; date?: string; error?: string }> {
+type BookResult = { result: "booked" | "exists" | "failed" | "not-repeating"; date?: string; error?: string };
+export async function bookNextVisit(j: any, localJobs: any[], addLocal?: (row: any) => void): Promise<BookResult> {
   if (!j?.isRecurring) return { result: "not-repeating" };
   const nextDate = computeNextRecurringDate(j, j.scheduledDate);
+  return bookNextVisitOn(j, nextDate, localJobs, addLocal);
+}
+
+// Same, on a date the caller picked (the catch-up sweep books the first
+// repeat from today on, never one already in the past).
+export async function bookNextVisitOn(j: any, nextDate: string, localJobs: any[], addLocal?: (row: any) => void): Promise<BookResult> {
+  if (!j?.isRecurring) return { result: "not-repeating" };
   if (!nextDate || nextDate <= String(j.scheduledDate || "")) return { result: "failed", error: "no next date" };
   const here = (localJobs || []).some((x: any) => x.id !== j.id && x.customerId === j.customerId && x.scheduledDate === nextDate && x.status !== "cancelled" && sameVisitKind(x, j));
   if (here || await nextVisitBookedOnServer(j, nextDate)) return { result: "exists", date: nextDate };
@@ -75,3 +83,16 @@ export const nextRouteDay = (j: any, todayYmd: string = today()): string => {
   t.setDate(t.getDate() + ((want - t.getDay() + 7) % 7));
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
 };
+
+// For the catch-up sweep: does the server have any later trash visit for
+// this customer (open, done or cancelled)? null when the read failed — the
+// sweep then books nothing rather than risk a second visit.
+export async function laterTrashVisitOnServer(j: any, ms = 8000): Promise<boolean | null> {
+  try {
+    const read = (supabase as any).from("jobs").select("id,status").eq("customerId", j.customerId)
+      .eq("serviceCategory", "trash_can").gt("scheduledDate", String(j.scheduledDate || "").slice(0, 10));
+    const r: any = await Promise.race([read, new Promise(res => setTimeout(() => res(null), ms))]);
+    if (!r || r.error || !Array.isArray(r.data)) return null;
+    return r.data.some((x: any) => x.id !== j.id);
+  } catch { return null; }
+}

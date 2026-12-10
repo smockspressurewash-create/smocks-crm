@@ -219,3 +219,29 @@ export function repeatChoice(job: any): string {
   if (mode === "months") return ({ 1: "monthly", 3: "quarterly" } as Record<number, string>)[n] || "";
   return ["weekly", "biweekly", "monthly", "quarterly"].includes(job.recurringFreq) ? job.recurringFreq : "";
 }
+
+// ─── Repeating customers with no next visit booked ───────────────────────
+// Owner report 2026-12-10: "it doesn't automatically book everybody every
+// quarter". Finishing a visit books the next one, but a visit marked done
+// another way (a database repair, an old app version, a failed save) can
+// leave a repeating customer with nothing booked. Returns each such
+// customer's latest finished visit: trash can visits only, still repeating,
+// nothing open for that customer, and no later visit cancelled (cancelled
+// means they were taken off the schedule).
+export function visitsMissingNext<T = any>(rows: T[]): T[] {
+  const byCustomer = new Map<string, any[]>();
+  for (const j of (Array.isArray(rows) ? rows : []) as any[]) {
+    if (!j?.customerId || j.serviceCategory !== "trash_can" || !visitDay(j)) continue;
+    const list = byCustomer.get(j.customerId) || [];
+    list.push(j);
+    byCustomer.set(j.customerId, list);
+  }
+  const out: any[] = [];
+  for (const list of byCustomer.values()) {
+    if (list.some(visitOpen)) continue;
+    const latest = [...list].sort((a, b) => visitDay(b).localeCompare(visitDay(a)))[0];
+    if (!latest || latest.status !== "completed" || !latest.isRecurring) continue;
+    out.push(latest);
+  }
+  return out as T[];
+}
