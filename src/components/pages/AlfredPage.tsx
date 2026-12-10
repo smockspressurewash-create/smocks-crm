@@ -1,5 +1,6 @@
 // auto-extracted from Crew Boss OS monolith
 import { filterAudience, AUDIENCE_SCHEMA } from "../../lib/bulkAudience";
+import { pdfToText, hasUsableText } from "../../lib/pdfText";
 import { SET_TERMS_TOOL, withTermsTemplate, nextTermsBody, estimateTermsFor } from "../../lib/legalTerms";
 import { pickDraftForSend, chooseRecipients, sendBulkDraft, bulkSendReport, guardBulkReply, type BulkDraft } from "../../lib/alfredBulkText";
 import React, { useState, useEffect, useRef, useCallback } from "react";
@@ -352,13 +353,16 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
   // well (Groq/Mistral/NVIDIA's configured free models here are text-only,
   // so left out of this list on purpose).
   const VISION_MODEL_PRIORITY = ["claude", "openai", "gemini", "openrouter"];
-  const getVisionModelChain = (opts?: { pdf?: boolean }): Array<{ modelId: string; apiKey: string }> => {
+  const getVisionModelChain = (opts?: { pdf?: boolean; textOnly?: boolean }): Array<{ modelId: string; apiKey: string }> => {
     const keys = (settings.modelKeys || {}) as Record<string, string>;
     // PDFs are only actually parsed by Claude/Gemini server-side (see
     // call-model.ts) — try those first for a PDF, but still fall back to
     // whatever else is configured rather than hard-failing (it'll just get
     // the "can't read PDFs directly" text stub, same as before).
-    const order = opts?.pdf ? ["claude", "gemini", "openai", "openrouter"] : VISION_MODEL_PRIORITY;
+    const base = opts?.pdf ? ["claude", "gemini", "openai", "openrouter"] : VISION_MODEL_PRIORITY;
+    // Plain text (e.g. a PDF's text read in the browser): any model with a
+    // key can read it, so text-only models (DeepSeek, Groq…) are fallbacks.
+    const order = opts?.textOnly ? [...base, ...Object.keys(MODELS).filter(id => !base.includes(id))] : base;
     return order.filter(id => keys[id]).map(id => ({ modelId: id, apiKey: keys[id] }));
   };
   // BUG FIX (user report) — "Couldn't analyze those screenshots. HTTP 503.
@@ -379,7 +383,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     // a while — was an instant, final failure with zero retry.
     return status === 503 || status === 529 || status === 429 || /overloaded|high demand|try again later|rate.?limit|timed out/i.test(msg);
   };
-  const callVisionModel = async (payload: any, timeoutMs: number, label: string, opts?: { pdf?: boolean; externalSignal?: AbortSignal }): Promise<any> => {
+  const callVisionModel = async (payload: any, timeoutMs: number, label: string, opts?: { pdf?: boolean; textOnly?: boolean; externalSignal?: AbortSignal }): Promise<any> => {
     // BUG FIX (user report) — "it's not working... it's something wrong on
     // our end." withTimeout is a plain Promise.race: when the timer wins,
     // it makes THIS function move on, but it never actually cancels the
@@ -6156,11 +6160,21 @@ UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change
         const a = attachments[i];
         const label = attachments.length > 1 ? ` (${i + 1} of ${attachments.length})` : "";
         setAttachProgressLabel(`Reading ${a.file.name}${label}…`);
-        const block = a.isPdf
+        // A PDF with a text layer goes to the model as plain text, so every
+        // model can read it (only Claude/Gemini read PDF files themselves).
+        let pdfText = "";
+        if (a.isPdf) {
+          try { pdfText = await pdfToText(await a.file.arrayBuffer()); } catch (e: any) { console.warn("[Alfred] PDF text read failed:", e?.message); }
+        }
+        const block = a.isPdf && hasUsableText(pdfText)
+          ? { type: "text", text: `Full text of the PDF "${a.file.name}":
+
+${pdfText}` }
+          : a.isPdf
           ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: a.base64 } }
           : { type: "image", source: { type: "base64", media_type: a.mediaType, data: a.base64 } };
         const ask = async (prompt: string) => {
-          const r: any = await callVisionModel({ messages: [{ role: "user", content: [block, { type: "text", text: prompt }] }], maxTokens: 8000 }, 120000, `Reading ${a.file.name}`, { pdf: a.isPdf, externalSignal: attachAbort.signal });
+          const r: any = await callVisionModel({ messages: [{ role: "user", content: [block, { type: "text", text: prompt }] }], maxTokens: 8000 }, 120000, `Reading ${a.file.name}`, { pdf: a.isPdf && block.type === "document", textOnly: block.type === "text", externalSignal: attachAbort.signal });
           return String(r?.text || "");
         };
         try {
