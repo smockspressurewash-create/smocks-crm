@@ -1456,7 +1456,12 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
         <div className="font-semibold text-sm flex items-center gap-2"><RouteIcon size={14} className="text-purple-400" />Route days</div>
         <div className="text-[10px] text-white/40">Every stop on each day, from your customers' trash days. Tap a day to see its map and order.</div>
         {(() => {
-          const cycleEnd = daysFromNow(91);
+          // BUG FIX (Will, 2026-12-10: "it still hasn't changed for the
+          // Friday"). The list stopped 91 days out, so a quarterly customer
+          // whose visit is later this week (Friday Dec 11) had its next visit
+          // (Mar 12, 91 days after it) one day past the end, while Mon-Thu
+          // customers showed theirs. 14 weeks covers every weekday's next one.
+          const cycleEnd = daysFromNow(98);
           const days = upcomingDays.filter(d => d.date <= cycleEnd);
           if (days.length === 0) return <div className="text-center py-4 text-white/30 text-xs">No trash can days scheduled yet.</div>;
           const shown = allRouteDays ? days : days.slice(0, 8);
