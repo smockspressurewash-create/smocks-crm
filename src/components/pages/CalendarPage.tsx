@@ -24,6 +24,7 @@ import {
 import { fmt, uid, today, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, uploadJobMedia, makeMediaThumbnail } from "../../lib/utils";
 import { PLATFORM_META, publishOnePlatform } from "../../lib/socialPublish";
 import { splitGuardedStatus, applyGuardedStatus, mergeGuarded } from "../../lib/jobStatusGuard";
+import { trashRepeatsBetween } from "../../lib/trashVisits";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { twilioSend, sendEmail, logOutboundSmsToInbox, emailShell, emailButton } from "../../lib/messaging";
 import { sendPushNotification } from "../../lib/push";
@@ -620,6 +621,18 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
   // Week view calc
   const weekStart = new Date(now); weekStart.setDate(now.getDate() - now.getDay() + off * 7);
   const weekDays = Array.from({ length: 7 }).map((_, i) => { const d = new Date(weekStart); d.setDate(weekStart.getDate() + i); return d; });
+  // Owner request (2026-12-10): repeating trash can customers show their
+  // next visit as booked too (lib/trashVisits.ts trashRepeatsBetween), so a
+  // quarterly customer shows this quarter and next. Shown, not draggable;
+  // tapping one opens the customer's booked visit.
+  const repeatByDate: Record<string, any[]> = {};
+  if (calSource !== "google" && (jobCategory === "all" || jobCategory === "trash_can")) {
+    const monthEnd = key(dim);
+    const weekEnd = weekDays[6].toISOString().slice(0, 10);
+    trashRepeatsBetween(jobs, tKey, monthEnd > weekEnd ? monthEnd : weekEnd)
+      .forEach(({ date, job }) => { (repeatByDate[date] = repeatByDate[date] || []).push(job); });
+  }
+  const repeatTitle = (j: any) => { const c = customers.find((x: any) => x.id === j.customerId); return `${c?.firstName || "Customer"} ${c?.lastName || ""}`.trim() + " · next trash can visit (booked) · tap to open their visit on " + j.scheduledDate; };
 
   return (
     <div className="space-y-4">
@@ -765,6 +778,12 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
                       </React.Fragment>;
                     })}
                     {dj.length > 3 && <div className="text-[9px] text-white/50">+{dj.length - 3} CRM</div>}
+                    {(repeatByDate[k] || []).slice(0, 2).map((j: any) => (
+                      <div key={"rep-" + j.id} onClick={(e: React.MouseEvent) => { if (reschedulingId) { e.stopPropagation(); pickRescheduleDay(k); return; } setSelectedJobId(j.id); }} className="text-[9px] px-1 py-0.5 rounded truncate cursor-pointer text-white/80 border border-dashed border-blue-500/60 bg-blue-950/30" title={repeatTitle(j)}>
+                        🗑 {customers.find((x: any) => x.id === j.customerId)?.firstName || "Next visit"}
+                      </div>
+                    ))}
+                    {(repeatByDate[k] || []).length > 2 && <div className="text-[9px] text-blue-300/60">+{repeatByDate[k].length - 2} next visits</div>}
                     {gd.slice(0, 2).map(ev => (
                       <div key={ev.id} onClick={() => setSelectedGEvent(ev)} className="text-[9px] px-1 py-0.5 rounded truncate bg-blue-700 text-white cursor-pointer hover:bg-blue-600 transition" title={ev.title}>
                         🔵 {ev.title}
@@ -782,6 +801,7 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
             <span className="flex items-center gap-1"><span className="w-2 h-2 rounded bg-green-600" />Done</span>
             <span className="flex items-center gap-1"><span className="w-2 h-2 rounded bg-red-800" />Cancelled</span>
             <span className="flex items-center gap-1"><span className="w-2 h-2 rounded bg-green-700" />☁ Synced to Google</span>
+            {calSource !== "google" && (jobCategory === "all" || jobCategory === "trash_can") && <span className="flex items-center gap-1"><span className="w-2 h-2 rounded border border-dashed border-blue-500" />🗑 Next trash can visit (booked)</span>}
             {calSource !== "crm" && <span className="flex items-center gap-1"><span className="w-2 h-2 rounded bg-blue-700" />Google only</span>}
           </div>
           </Glass>
@@ -885,6 +905,12 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
                         {initials && <div className="text-[8px] opacity-60 mt-0.5">{initials}</div>}
                       </div>;
                     })}
+                    {(repeatByDate[k] || []).map((j: any) => (
+                      <div key={"rep-" + j.id} onClick={() => setSelectedJobId(j.id)} title={repeatTitle(j)} className="text-[10px] p-1.5 rounded cursor-pointer text-white/80 border border-dashed border-blue-500/60 bg-blue-950/30">
+                        <div className="font-semibold truncate">🗑 {customers.find((x: any) => x.id === j.customerId)?.firstName}</div>
+                        <div className="opacity-75">Next visit · booked</div>
+                      </div>
+                    ))}
                     {(calSource !== "crm" ? (gByDate[k] || []) : []).map((ev: GCalEvent) => (
                       <div key={ev.id} onClick={() => setSelectedGEvent(ev)} className="text-[10px] p-1.5 rounded bg-blue-700 text-white cursor-pointer hover:bg-blue-600 transition">
                         <div className="font-semibold truncate">🔵 {ev.title}</div>

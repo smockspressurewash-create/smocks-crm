@@ -69,6 +69,39 @@ export function visitDates(job: any, end: string, max = 60): string[] {
   }
   return out;
 }
+// The visit after this one (its next repeat), or "" when it doesn't repeat.
+export const followingVisitDate = (job: any): string => {
+  const d = visitDay(job);
+  if (!d || !job?.isRecurring) return "";
+  const n = computeNextRecurringDate(job, d);
+  return n && n > d ? n : "";
+};
+
+// Owner request (Will, 2026-12-10): "book one quarter ahead so clients can
+// see it, so it always has 2 quarters booked". Each customer keeps ONE real
+// visit row (the scheduler texts and rolls forward from that row; a second
+// row would double the texts), and the visit after it is shown as booked on
+// the Calendar and in the customer portal. When the real visit is finished,
+// that next visit becomes the real row and the one after it is shown.
+// Returns each repeat of the live trash rows from `start` to `end`, minus
+// the row's own date and any day the customer already has a real visit.
+export function trashRepeatsBetween<T = any>(rows: T[], start: string, end: string): { date: string; job: T }[] {
+  const list = (Array.isArray(rows) ? rows : []).filter((j: any) => j && j.serviceCategory === "trash_can") as any[];
+  const real = new Set(list.filter(j => j.status !== "cancelled" && visitDay(j)).map(j => `${customerKey(j)}|${visitDay(j)}`));
+  const out: { date: string; job: T }[] = [];
+  const seen = new Set<string>();
+  for (const j of liveTrashRows(list, start)) {
+    if (!j.isRecurring) continue;
+    visitDates(j, end).forEach((d, i) => {
+      const k = `${customerKey(j)}|${d}`;
+      if (i === 0 || d < start || real.has(k) || seen.has(k)) return;
+      seen.add(k);
+      out.push({ date: d, job: j });
+    });
+  }
+  return out;
+}
+
 // True when this visit (or one of its repeats) falls on `day`.
 export const visitOnDay = (job: any, day: string): boolean => visitDates(job, day, 400).includes(day);
 // The first repeat on or after `day`, counting from the visit's date.

@@ -17,6 +17,7 @@ import { SaveCardModal } from "../ui/SaveCardModal";
 import { getPublicSquareConfig, confirmSquareInvoicePayment } from "../../lib/square";
 import { getMySavedCard, getMySavedCards, detachMyPaymentMethod, sendPaymentReceipt, confirmInvoicePayment, type StripeSavedCard } from "../../lib/stripe";
 import { seedRewardTiers } from "../../lib/seed";
+import { followingVisitDate } from "../../lib/trashVisits";
 
 // Public, unauthenticated-by-default route (#/client) — a customer-facing
 // portal with its own Supabase email/password auth, intentionally separate
@@ -646,6 +647,15 @@ export function ClientAuthPortal({
   // buried below a year of completed history).
   const upcomingJobs = myJobs.filter(j => j.status !== "completed" && j.status !== "cancelled").sort((a, b) => (a.scheduledDate || "").localeCompare(b.scheduledDate || ""));
   const pastJobs = myJobs.filter(j => j.status === "completed" || j.status === "cancelled");
+  // Owner request (2026-12-10): a repeating trash can customer sees the
+  // visit after their next one as booked too, so two visits always show.
+  // It is the next repeat of their booked visit (lib/trashVisits.ts), shown
+  // read-only; it becomes a real visit when the one before it is finished.
+  const nextBookedVisits = upcomingJobs
+    .filter((j: any) => j.serviceCategory === "trash_can" && j.isRecurring)
+    .map(j => ({ job: j, date: followingVisitDate(j) }))
+    .filter(x => x.date && !myJobs.some(o => o.id !== x.job.id && o.status !== "cancelled" && (o.scheduledDate || "").slice(0, 10) === x.date))
+    .sort((a, b) => a.date.localeCompare(b.date));
   const myQuotesAll = myEstimates.filter(e => e.customerId === cust.id && !e.invoiced).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
   const myQuotes = propertyFilterAddress
     ? myQuotesAll.filter(e => myJobsList.find((j: any) => j.id === e.jobId)?.address === propertyFilterAddress)
@@ -976,6 +986,20 @@ export function ClientAuthPortal({
                     }
                     return <button onClick={() => setRescheduleJobId(j.id)} className="mt-2 text-[11px] text-blue-400 hover:text-blue-300 flex items-center gap-1"><CalendarClock size={11} />Request Reschedule</button>;
                   })()}
+                </Glass>
+              ))}
+              {nextBookedVisits.map(({ job: j, date }) => (
+                <Glass key={"next-" + j.id} className="p-4 mb-2">
+                  <div className="flex items-center justify-between mb-2 gap-2">
+                    <div className="text-sm font-medium truncate">{j.address}</div>
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      {j.isRecurring && <Badge tone="purple"><Repeat size={9} className="inline mr-0.5" />{j.recurringFreq || "Recurring"}</Badge>}
+                      <Badge tone="blue">booked</Badge>
+                    </div>
+                  </div>
+                  <div className="text-xs text-white/40">{date}{j.scheduledTime ? ` · ${j.scheduledTime}` : ""}</div>
+                  {(portalData?.accounts?.length || 0) > 1 && <div className="text-[10px] text-red-400/70 mt-0.5">{companyName}</div>}
+                  <div className="text-[11px] text-white/40 mt-1">The visit after your {j.scheduledDate} cleaning.</div>
                 </Glass>
               ))}
             </div>
