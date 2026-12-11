@@ -53,9 +53,14 @@ export async function bookNextVisitOn(j: any, nextDate: string, localJobs: any[]
   const here = (localJobs || []).some((x: any) => x.id !== j.id && x.customerId === j.customerId && x.scheduledDate === nextDate && x.status !== "cancelled" && sameVisitKind(x, j));
   if (here || await nextVisitBookedOnServer(j, nextDate)) return { result: "exists", date: nextDate };
   const row = nextVisitRow(j, nextDate);
-  addLocal?.(row);
   const r = await tolerantJobWrite(row, x => (supabase as any).from("jobs").insert(x).select("id"));
   if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) return { result: "failed", date: nextDate, error: r?.error?.message || "the server didn't confirm it" };
+  // Shown only once the server has it (owner report 2026-12-11, "failed to
+  // save" on two Friday stops): a visit put on screen before a save that
+  // then failed stayed there with an id the server never had, so finishing
+  // it on its day matched 0 rows ("the server didn't confirm the update")
+  // while the scheduler's real copy of that visit stayed open.
+  addLocal?.(row);
   return { result: "booked", date: nextDate };
 }
 

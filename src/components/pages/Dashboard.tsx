@@ -60,7 +60,7 @@ const DASH_POST_DEFAULTS = [
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { sendAutoOnMyWay, pickNextStop, confirmSecondOtw } from "../../lib/onMyWay";
 import { chargeOnFinish } from "../../lib/autoCharge";
-import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer } from "../../lib/jobStatusGuard";
+import { splitGuardedStatus, applyGuardedStatus, mergeGuarded, fetchServerJob, finishedOnServer, undoLocalChange } from "../../lib/jobStatusGuard";
 import { trackJobWrite } from "../../lib/jobSync";
 import { isNetworkFailure, queueJobPatch } from "../../lib/jobOutbox";
 import { bookNextVisit, isStuckStop, nextRouteDay } from "../../lib/stopRepair";
@@ -792,7 +792,27 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   const ownerUpdateJob = (jid: string, patchIn: any): Promise<any> => {
     // A start/arrival status never flips a finished job back (lib/jobStatusGuard.ts).
     const { rest: patch, guardedStatus } = splitGuardedStatus(patchIn);
-    setJobs((prev: any[]) => prev.map((j: any) => j.id === jid ? mergeGuarded(j, patchIn) : j));
+    // The copy before this change, so a save the server refuses can be taken
+    // back off the screen (owner report 2026-12-11: a trash stop showed done with
+    // a "Failed to save" error, then came back not done on the next refresh).
+    let before: any = null;
+    setJobs((prev: any[]) => prev.map((j: any) => { if (j.id !== jid) return j; before = j; return mergeGuarded(j, patchIn); }));
+    const refused = (): void => {
+      if (!before) return;
+      const was = before;
+      setJobs((prev: any[]) => prev.map((j: any) => j.id === jid ? undoLocalChange(j, was, patchIn) : j));
+    };
+    // 0 rows: say whether the server has this job at all (a copy only on
+    // this phone vs. one it refused), so the next report says which.
+    const notConfirmed = async (): Promise<void> => {
+      const live = await fetchServerJob(jid, 4000);
+      if (live) { toast?.("Failed to save — the server didn't confirm the update.", "red"); return; }
+      // Can't see the stop: either this phone's sign-in ran out (then every
+      // save fails) or the stop is a copy only on this phone.
+      const { data: sess } = await (supabase as any).auth.getSession().catch(() => ({ data: null }));
+      const ok = sess?.session && (await (supabase as any).from("jobs").select("id").limit(1).then((r: any) => Array.isArray(r?.data) && r.data.length > 0, () => false));
+      toast?.(ok ? "Failed to save — this stop isn't on the server (an old copy on this phone). Close and reopen the app, then finish it again." : "Failed to save — you're signed out on this phone. Sign in again, then finish the stop.", "red");
+    };
     if (guardedStatus) applyGuardedStatus(jid, guardedStatus).then(() => {}, () => {});
     if (Object.keys(patch).length === 0) return Promise.resolve({ data: [{ id: jid }] });
     // No signal: the change is kept on this phone and sent when the signal
@@ -819,7 +839,8 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           // checklist writes — a silently-dropped write here means the
           // owner's own shift clock reads as stuck without any explanation.
           console.warn("[ownerUpdateJob] update matched 0 rows for", jid);
-          toast?.("Failed to save — the server didn't confirm the update.", "red");
+          refused();
+          await notConfirmed();
           return { ...result, error: result?.error || new Error("0 rows matched") };
         }
         if (result?.error) {
@@ -828,10 +849,11 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           OWNER_CORE_JOB_COLUMNS.forEach(k => { if ((patch as any)[k] !== undefined) core[k] = (patch as any)[k]; });
           if (Object.keys(core).length > 0) {
             const retry = await (supabase as any).from("jobs").update(core).eq("id", jid).select("id");
-            if (retry?.error) { console.error("[ownerUpdateJob] core retry failed:", retry.error.message); toast?.("Failed to save — " + retry.error.message, "red"); }
-            else if (!Array.isArray(retry?.data) || retry.data.length === 0) { console.error("[ownerUpdateJob] core retry matched 0 rows"); toast?.("Failed to save — the server didn't confirm the update.", "red"); }
+            if (retry?.error) { console.error("[ownerUpdateJob] core retry failed:", retry.error.message); refused(); toast?.("Failed to save — " + retry.error.message, "red"); }
+            else if (!Array.isArray(retry?.data) || retry.data.length === 0) { console.error("[ownerUpdateJob] core retry matched 0 rows"); refused(); await notConfirmed(); return { ...retry, error: new Error("0 rows matched") }; }
             return retry;
           }
+          refused();
           toast?.("Failed to save — " + result.error.message, "red");
           return result;
         }
@@ -839,7 +861,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
       })
       .catch((e: any) => {
         if (isNetworkFailure({ error: e })) return keepForLater();
-        console.error("[ownerUpdateJob] threw:", e?.message); toast?.("Failed to save — " + (e?.message || "unknown error"), "red"); return { error: e };
+        console.error("[ownerUpdateJob] threw:", e?.message); refused(); toast?.("Failed to save — " + (e?.message || "unknown error"), "red"); return { error: e };
       }));
   };
 

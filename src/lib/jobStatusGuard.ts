@@ -38,6 +38,18 @@ export const mergeGuarded = (job: any, patch: Record<string, any>) => {
 // that taps Finish on a stop already finished elsewhere doesn't charge the
 // card, text the next customer or book the next visit a second time.
 // Also the cans-not-out fee state, so a second device can't charge it twice.
+// A save the server refused: put the fields it changed back to what they
+// were before, so the screen matches the server (owner report 2026-12-11: a
+// stop showed done after "Failed to save", then went back to not done on the
+// next refresh). A field edited again since then is left alone.
+export const undoLocalChange = (current: any, before: any, patch: Record<string, any>) => {
+  const shown = mergeGuarded(before, patch);
+  const same = (a: any, b: any) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const out: any = { ...current };
+  for (const k of Object.keys(patch || {})) if (same(current?.[k], shown[k])) out[k] = before?.[k];
+  return out;
+};
+
 export const fetchServerJob = async (jobId: string, ms = 6000): Promise<{ status?: string; paymentStatus?: string; completedAt?: string | null; inconvenienceFeeCharged?: number | null; inconvenienceFeePendingConfirmation?: boolean | null; commLog?: any[] } | null> => {
   try {
     const read = (supabase as any).from("jobs").select("id,status,paymentStatus,completedAt,inconvenienceFeeCharged,inconvenienceFeePendingConfirmation,commLog").eq("id", jobId).limit(1);
