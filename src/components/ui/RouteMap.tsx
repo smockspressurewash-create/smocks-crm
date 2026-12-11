@@ -77,8 +77,23 @@ export default function RouteMap({ stops, start, onMove, movedId }: {
       L.polyline(pts, { color: "#ef4444", weight: 4, opacity: 0.95, className: "crew-route-line" }).addTo(g);
     }
     const markers: { m: L.Marker; i: number }[] = [];
+    // Two stops on the exact same map spot (an address the map lookup only
+    // found to the street or town) drew one pin on top of the other, so
+    // stop 1 looked missing (Will 2026-12-11: "it doesn't ever show the
+    // first one"). Nudge each later pin on a shared spot a little to the
+    // side so every number shows. The route line still uses the real spot.
+    const spotCount = new Map<string, number>();
+    const shown = (s: RouteMapStop): [number, number] => {
+      const k = `${s.lat!.toFixed(5)},${s.lng!.toFixed(5)}`;
+      const n = spotCount.get(k) || 0;
+      spotCount.set(k, n + 1);
+      if (!n) return [s.lat!, s.lng!];
+      const a = (n * 2 * Math.PI) / 6;
+      return [s.lat! + 0.00018 * Math.cos(a), s.lng! + 0.00024 * Math.sin(a)];
+    };
     for (const { s, i } of placed) {
-      const mk = L.marker([s.lat!, s.lng!], { icon: pin(i + 1, s.id === movedId), draggable: true, autoPan: true, title: s.name, zIndexOffset: s.id === movedId ? 1000 : 0 }).addTo(g);
+      const at = shown(s);
+      const mk = L.marker(at, { icon: pin(i + 1, s.id === movedId), draggable: true, autoPan: true, title: s.name, zIndexOffset: s.id === movedId ? 1000 : 0 }).addTo(g);
       const html = document.createElement("div");
       html.className = "text-xs";
       html.innerHTML = `<div style="font-weight:600">${i + 1}. ${esc(s.name)}</div>${s.time ? `<div style="opacity:.7">${esc(s.time)}</div>` : ""}<div style="display:flex;gap:6px;margin-top:6px"><button data-dir="-1" ${i === 0 ? "disabled" : ""} class="crew-route-btn">◀ Earlier</button><button data-dir="1" ${i === stops.length - 1 ? "disabled" : ""} class="crew-route-btn">Later ▶</button></div><div style="opacity:.55;margin-top:4px">Or drag this pin onto another stop.</div>`;
@@ -98,7 +113,7 @@ export default function RouteMap({ stops, start, onMove, movedId }: {
           const px = here.distanceTo(m.latLngToContainerPoint(o.m.getLatLng()));
           if (px < bestPx) { bestPx = px; best = o.i; }
         }
-        mk.setLatLng([s.lat!, s.lng!]);
+        mk.setLatLng(at);
         // Let Leaflet finish the drag before the pins are redrawn.
         if (best >= 0) window.setTimeout(() => moveRef.current(i, best), 0);
       });
