@@ -60,9 +60,22 @@ export const chargeOnFinish = async (opts: {
   job: any; customer: any; settings: any;
   saveJob: (jobId: string, patch: Partial<Job>) => any;
   toast?: (msg: string, color?: string) => void;
+  // The owner tapped "Charge card on file" on an already-finished job (Will,
+  // 2026-12-11: "I can't because he's already marked as complete"). Charges
+  // any unpaid job with a saved card, whatever the auto-charge switches say.
+  manual?: boolean;
 }): Promise<"charged" | "skipped" | "failed"> => {
-  const { job, customer, settings, saveJob, toast } = opts;
-  if (!autoChargeEligible(job, customer, settings)) {
+  const { job, customer, settings, saveJob, toast, manual } = opts;
+  if (manual) {
+    const due = jobAmountDue(job, settings);
+    const why = !customer ? "no customer is linked to this job"
+      : !settings?.stripePublishableKey ? "Stripe isn't connected"
+      : (!customer.stripeCustomerId || !customer.savedPaymentMethodId) ? "no saved card is linked to this customer"
+      : due <= 0 ? "this job has no amount"
+      : String(job.paymentStatus || "").toLowerCase() === "paid" ? "this job is already paid"
+      : null;
+    if (why) { toast?.(`Can't charge: ${why}.`, "yellow"); return "skipped"; }
+  } else if (!autoChargeEligible(job, customer, settings)) {
     const missed = autoChargeMissedReason(job, customer, settings);
     if (missed) {
       const name = customer ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim() || "this customer" : "this stop";

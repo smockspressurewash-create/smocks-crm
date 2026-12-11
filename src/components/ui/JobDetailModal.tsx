@@ -37,6 +37,7 @@ import { usePersistentRaw } from "../../hooks/usePersistentRaw";
 import { supabase } from "../../lib/supabase";
 import { removeCrewEventsForJobs } from "../../lib/calendarSync";
 import { jobPriceWithTax } from "../../lib/salesTax";
+import { chargeOnFinish } from "../../lib/autoCharge";
 import { Glass } from "./Glass";
 import { GBtn } from "./GBtn";
 import { GInput } from "./GInput";
@@ -230,6 +231,7 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
   // InvoicesPage.tsx's stripePayInvoice pattern (same StripePaymentModal
   // component/props) rather than building a second charge UI.
   const [chargeCardOpen, setChargeCardOpen] = useState(false);
+  const [chargingOnFile, setChargingOnFile] = useState(false);
   const [markPaidOpen, setMarkPaidOpen] = useState(false);
   const [sendingReview, setSendingReview] = useState(false);
   const [showInvoicePreview, setShowInvoicePreview] = useState(false);
@@ -1656,6 +1658,24 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
                 {!!settings?.stripePublishableKey && c && (
                   <GBtn onClick={() => setChargeCardOpen(true)} className="!text-xs !py-1.5 !bg-gradient-to-r !from-[#635BFF] !to-[#4F46E5] !border-[#635BFF]/50">
                     <CreditCard size={11} className="inline mr-1" />Charge Card
+                  </GBtn>
+                )}
+                {/* Will (2026-12-11): a finished job that wasn't charged automatically
+                    can be charged to the saved card from here (lib/autoCharge.ts). */}
+                {!!settings?.stripePublishableKey && c?.stripeCustomerId && c?.savedPaymentMethodId && (
+                  <GBtn
+                    disabled={chargingOnFile}
+                    onClick={async () => {
+                      if (chargingOnFile) return;
+                      if (!window.confirm(`Charge ${c.firstName || "this customer"}'s card on file ${fmt(jobPriceWithTax(job, settings).total)}?`)) return;
+                      setChargingOnFile(true);
+                      try {
+                        await chargeOnFinish({ job, customer: c, settings, saveJob: (id, p) => updateJob(id, p as any), toast, manual: true });
+                      } finally { setChargingOnFile(false); }
+                    }}
+                    className="!text-xs !py-1.5 !bg-emerald-900/40 !border-emerald-600/50 !text-emerald-200"
+                  >
+                    <CreditCard size={11} className="inline mr-1" />{chargingOnFile ? "Charging…" : `Charge card on file${c.savedPaymentMethodLabel ? ` (${c.savedPaymentMethodLabel})` : ""}`}
                   </GBtn>
                 )}
                 {/* Will (2026-12-05): a real "Mark Paid" button right next to Send Invoice (was a
