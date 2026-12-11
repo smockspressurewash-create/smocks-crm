@@ -37,6 +37,23 @@ export const autoChargeEligible = (job: any, customer: any, settings: any): bool
   return trashRule || customerRule;
 };
 
+// Why a job that should be charged on finish (a trash can stop with the
+// switch on, or an opted-in customer's repeating job) can't be. null when
+// the job isn't meant to be charged, is paid, or can be charged.
+// Owner report (2026-12-11): "it's only charging certain people and not
+// others" — the ones with no card linked were skipped with no message.
+export const autoChargeMissedReason = (job: any, customer: any, settings: any): string | null => {
+  if (!job || jobAmountDue(job, settings) <= 0) return null;
+  if (String(job.paymentStatus || "").toLowerCase() === "paid") return null;
+  const trashRule = job.serviceCategory === "trash_can" && settings?.trashAutoCharge === true;
+  const customerRule = !!job.isRecurring && !!customer?.autoChargeRecurringJobs;
+  if (!trashRule && !customerRule) return null;
+  if (!customer) return "no customer is linked to this job";
+  if (!settings?.stripePublishableKey) return "Stripe isn't connected";
+  if (!customer.stripeCustomerId || !customer.savedPaymentMethodId) return "no saved card is linked to this customer";
+  return null;
+};
+
 const claimKey = (job: any) => `crm.autoCharge.${job?.id}`;
 
 export const chargeOnFinish = async (opts: {
@@ -45,7 +62,18 @@ export const chargeOnFinish = async (opts: {
   toast?: (msg: string, color?: string) => void;
 }): Promise<"charged" | "skipped" | "failed"> => {
   const { job, customer, settings, saveJob, toast } = opts;
-  if (!autoChargeEligible(job, customer, settings)) return "skipped";
+  if (!autoChargeEligible(job, customer, settings)) {
+    const missed = autoChargeMissedReason(job, customer, settings);
+    if (missed) {
+      const name = customer ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim() || "this customer" : "this stop";
+      await Promise.resolve(saveJob(job.id, {
+        tags: Array.from(new Set([...(job.tags || []), "Not charged"])),
+        commLog: [...(job.commLog || []), { id: `charge-skip-${Date.now()}`, type: "note" as const, date: localDateStr(), note: `⚠️ Card not charged automatically: ${missed}` }],
+      } as any)).catch(() => {});
+      toast?.(`Didn't charge ${name}: ${missed}. Marked "Not charged" — save their card or collect another way.`, "yellow");
+    }
+    return "skipped";
+  }
   try { if (localStorage.getItem(claimKey(job))) return "skipped"; localStorage.setItem(claimKey(job), String(Date.now())); } catch { /* private mode */ }
   // This device's copy can be old (a second phone, or the app just woken
   // up): ask the server whether the job was already paid before charging.

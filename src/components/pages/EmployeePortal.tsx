@@ -33,7 +33,7 @@ import { chargeSavedPaymentMethod, sendPaymentReceipt, listCustomerPaymentMethod
 import { cansNotOut, cansNotOutDone, cansNotOutFee } from "../../lib/cansNotOut";
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, CartesianGrid } from "recharts";
 import { sendAutoOnMyWay, confirmSecondOtw } from "../../lib/onMyWay";
-import { autoChargeEligible, chargeOnFinish } from "../../lib/autoCharge";
+import { autoChargeEligible, autoChargeMissedReason, chargeOnFinish } from "../../lib/autoCharge";
 import { trashChecklistOff } from "../../lib/trashChecklist";
 import { skipVisitPlan } from "../../lib/skipVisit";
 import { calendarCheckSoon } from "../../lib/calendarSync";
@@ -1838,6 +1838,8 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
       if (!isPreview && !isOwnerSelf) emailOwnerJobDone(patch);
       if (!isPreview && effPerms.can_process_payments) {
         await chargeOnFinish({ job: done, customer, settings, toast, saveJob: (id: string, p: Partial<Job>) => id === job.id ? onUpdateJob(p) : onUpdateOtherJob?.(id, p) });
+      } else if (!isPreview && autoChargeEligible(done, customer, settings)) {
+        toast("Card not charged: your account isn't allowed to take payments. The owner needs to charge this stop.", "yellow");
       }
       sendAutoOnMyWay({ finished: job, next: nextJob, customer: nextJobCustomer, settings, toast, logOnNextJob: onUpdateOtherJob, isPreview });
       if (onComplete) onComplete(); else onBack();
@@ -2081,7 +2083,12 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
                   // screen after this (and the charge) shows the right total.
                   const priced = jobPriceWithTax(job, settings);
                   if (priced.jobPatch) onUpdateJob(priced.jobPatch as any);
-                  if (!autoEligible) { setCompleteStep("payment"); return; }
+                  if (!autoEligible) {
+                    const missed = autoChargeMissedReason(job, customer, settings);
+                    if (missed) toast(`Card not charged automatically: ${missed}. Collect payment below.`, "yellow");
+                    else if (autoChargeEligible(job, customer, settings) && !effPerms.can_process_payments) toast("Card not charged: your account isn't allowed to take payments. Collect payment below or ask the owner.", "yellow");
+                    setCompleteStep("payment"); return;
+                  }
                   setChargingCardNow(true);
                   try {
                     await chargeSavedPaymentMethod(customer.stripeCustomerId!, customer.savedPaymentMethodId!, Math.round(priced.total * 100), "usd", `${(job as any).serviceCategory === "trash_can" ? "Trash can cleaning" : "Recurring job"} — ${job.address || ""}`, undefined, (job as any).owner_id);

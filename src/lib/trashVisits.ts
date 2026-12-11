@@ -133,7 +133,7 @@ export function nextVisitDate(job: any, today: string): string {
 // ─── The next visit's row ─────────────────────────────────────────────────
 // Tags that belong to one visit: the one-time move anchor, a failed card
 // charge, a reported problem, "needs scheduling". The next visit starts clean.
-export const ONE_VISIT_TAGS = ["Problem", "Card failed", "Needs Scheduling"];
+export const ONE_VISIT_TAGS = ["Problem", "Card failed", "Not charged", "Needs Scheduling"];
 export const nextVisitTags = (tags: any): string[] =>
   (Array.isArray(tags) ? tags : []).filter((t: any) => !(typeof t === "string" && (t.startsWith(USUAL_CYCLE_TAG) || ONE_VISIT_TAGS.includes(t))));
 
