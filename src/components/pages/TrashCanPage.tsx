@@ -6,6 +6,7 @@
 // pricing/timing settings, the filtered job list, a same-day route builder
 // (see lib/utils.ts's buildOptimizedRoute), and the public signup link.
 import React, { useState, useEffect } from "react";
+import { type RouteLocks, isLockedCustomer, setLocksFor, relockSaved } from "../../lib/routeLocks";
 import { Trash2, Copy, DollarSign, Clock, Route as RouteIcon, Users, Calendar, GripVertical, Send, Plus, X, Check, Edit2, ChevronUp, ChevronDown, CreditCard, AlertTriangle, FileText, MapPin } from "lucide-react";
 import { orderDayStops, timeToMinutes, sameSpotStops, fmt, uid, today, daysFromNow, buildOptimizedRoute, orderWithLocks, haversineMiles, computeNextRecurringDate, computeDiscountsTotal, repeatDayPatch, usualCycleDate, USUAL_CYCLE_TAG, trashDayPatch, trashWeekday, nextVisitBase } from "../../lib/utils";
 import { SalesTaxControl, defaultTaxRate } from "../ui/SalesTaxControl";
@@ -372,15 +373,13 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   };
   const routeLunch = { lunchMinutes: Number((settings as any)?.routeLunchMinutes) || 0, lunchEarliestMinutes: 240 };
   // Locked stops (by customer, so a lock carries to every repeat visit).
-  const routeLocks: Record<string, boolean> = (settings as any)?.trashRouteLocks || {};
-  const isLocked = (jobId: string) => { const j = trashJobs.find(x => x.id === jobId); return !!(j && routeLocks[j.customerId]); };
+  // A lock remembers the stop's saved time and weekday (lib/routeLocks.ts),
+  // so a locked stop whose time goes missing gets it back.
+  const routeLocks: RouteLocks = (settings as any)?.trashRouteLocks || {};
+  const isLocked = (jobId: string) => { const j = trashJobs.find(x => x.id === jobId); return isLockedCustomer(routeLocks, j?.customerId); };
   const setLocks = (jobIds: string[], on: boolean) => {
-    const cids = jobIds.map(id => trashJobs.find(x => x.id === id)?.customerId).filter(Boolean) as string[];
-    setSettings?.((prev: any) => {
-      const next = { ...(prev?.trashRouteLocks || {}) };
-      for (const cid of cids) { if (on) next[cid] = true; else delete next[cid]; }
-      return { ...prev, trashRouteLocks: next };
-    });
+    const js = jobIds.map(id => trashJobs.find(x => x.id === id)).filter(Boolean) as any[];
+    setSettings?.((prev: any) => ({ ...prev, trashRouteLocks: setLocksFor(prev?.trashRouteLocks, js, on) }));
   };
   const moveRouteStop = (from: number, to: number) => {
     if (!route || from === to) return;
@@ -414,12 +413,16 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
   const saveRouteOrder = async (entries: any[], startMin: number): Promise<{ saved: number; total: number }> => {
     const stops = entries.filter((e: any) => e.kind === "job");
     let saved = 0;
+    const savedRows: any[] = [];
     for (const e of stops) {
       const t = minToHhmm(startMin + (e.startMinutes || 0));
       const j = trashJobs.find(x => x.id === e.jobId);
+      if (j) savedRows.push({ customerId: j.customerId, scheduledDate: j.scheduledDate, scheduledTime: t });
       if (!j || j.scheduledTime === t) { saved++; continue; }
       if (await patchJobs([e.jobId], { scheduledTime: t })) saved++;
     }
+    // Locked stops keep their lock at the newly saved time.
+    if (savedRows.length) setSettings?.((prev: any) => ({ ...prev, trashRouteLocks: relockSaved(prev?.trashRouteLocks, savedRows) }));
     if (saved > 0) calendarCheckSoon();
     return { saved, total: stops.length };
   };
@@ -1323,7 +1326,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
               const ids = route.filter((e: any) => e.kind === "job").map((e: any) => e.jobId as string);
               const lockedCount = ids.filter(isLocked).length;
               return <div className="flex gap-1.5 flex-wrap" data-route-lock-bar>
-                <GBtn variant="ghost" className="!text-[11px] !py-1" onClick={() => { setLocks(ids, true); toast?.("Whole route locked 🔒 — save the order to keep these times", "green"); }} data-route-lock-all>🔒 Lock whole route</GBtn>
+                <GBtn variant="ghost" className="!text-[11px] !py-1" onClick={() => { setLocks(ids, true); toast?.(routeSaved ? "Whole route locked 🔒 — these stops keep their spots" : "Whole route locked 🔒 — tap Save this order to keep this order", "green"); }} data-route-lock-all>🔒 Lock whole route</GBtn>
                 {lockedCount > 0 && <GBtn variant="ghost" className="!text-[11px] !py-1" onClick={() => setLocks(ids, false)} data-route-unlock-all>Unlock all ({lockedCount})</GBtn>}
                 {lockedCount > 0 && lockedCount < ids.length && <GBtn className="!text-[11px] !py-1" onClick={() => buildRoute("optimize")} data-route-reoptimize><RouteIcon size={11} className="inline mr-1" />Re-optimize unlocked stops</GBtn>}
               </div>;

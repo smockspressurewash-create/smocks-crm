@@ -3,6 +3,7 @@ import { supabase } from "../lib/supabase";
 import { placeStopInDay, timeToMinutes, today } from "../lib/utils";
 import { geocodeAddresses } from "../lib/geocode";
 import { trackJobWrite } from "../lib/jobSync";
+import { lockedTimesToRestore, isLockedCustomer } from "../lib/routeLocks";
 
 // A trash can stop added to a route day with no time (new customer, signup,
 // trash day changed, moved to another day, Alfred, a job made by hand) is
@@ -21,6 +22,23 @@ export function useRoutePlacement(opts: { jobs: any[]; setJobs: (fn: (prev: any[
     if (!enabled || busy.current) return;
     const todayYmd = today();
     const isTrash = (j: any) => j?.serviceCategory === "trash_can";
+    // A locked stop whose time went missing gets its locked time back first,
+    // so it is never placed somewhere new by map.
+    const locks = settings?.trashRouteLocks || {};
+    const restore = lockedTimesToRestore(jobs as any[], locks, todayYmd).filter(r => !tried.current.has(r.id));
+    if (restore.length > 0) {
+      busy.current = true;
+      (async () => {
+        try {
+          for (const r of restore) {
+            tried.current.add(r.id);
+            setJobs(prev => prev.map((x: any) => x.id === r.id && timeToMinutes(x.scheduledTime) == null ? { ...x, scheduledTime: r.scheduledTime } : x));
+            await trackJobWrite(r.id, (supabase as any).from("jobs").update({ scheduledTime: r.scheduledTime }).eq("id", r.id).or("scheduledTime.is.null,scheduledTime.eq.").select("id")).catch(() => null);
+          }
+        } finally { busy.current = false; }
+      })();
+      return;
+    }
     const dayHasOrder = (j: any) => jobs.some((x: any) => x.id !== j.id && isTrash(x) && x.scheduledDate === j.scheduledDate && x.status !== "cancelled" && timeToMinutes(x.scheduledTime) != null);
     const todo = jobs.filter((j: any) => isTrash(j) && j.status === "scheduled" && timeToMinutes(j.scheduledTime) == null
       && String(j.scheduledDate || "") >= todayYmd && j.dayAssignmentConfirmed !== false && !tried.current.has(j.id) && dayHasOrder(j));
@@ -37,7 +55,8 @@ export function useRoutePlacement(opts: { jobs: any[]; setJobs: (fn: (prev: any[
           const loc = typeof j.lat === "number" && typeof j.lng === "number" ? { lat: j.lat, lng: j.lng } : geo[String(j.address || "").trim()];
           if (!loc) continue;
           const day = working.filter((x: any) => isTrash(x) && x.scheduledDate === j.scheduledDate && x.status !== "cancelled" && x.id !== j.id);
-          const spot = placeStopInDay(day, loc);
+          const timed = day.filter((x: any) => timeToMinutes(x.scheduledTime) != null).sort((a: any, b: any) => (timeToMinutes(a.scheduledTime) as number) - (timeToMinutes(b.scheduledTime) as number));
+          const spot = placeStopInDay(day, loc, { keepFirst: isLockedCustomer(locks, timed[0]?.customerId), keepLast: isLockedCustomer(locks, timed[timed.length - 1]?.customerId) });
           if (!spot) continue;
           const patch = { scheduledTime: spot.time, lat: loc.lat, lng: loc.lng };
           const w = working.find((x: any) => x.id === j.id); if (w) Object.assign(w, patch);
@@ -48,5 +67,5 @@ export function useRoutePlacement(opts: { jobs: any[]; setJobs: (fn: (prev: any[
         busy.current = false;
       }
     })();
-  }, [jobs, enabled]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [jobs, enabled, settings?.trashRouteLocks]); // eslint-disable-line react-hooks/exhaustive-deps
 }

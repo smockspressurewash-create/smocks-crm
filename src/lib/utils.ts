@@ -1718,14 +1718,19 @@ export function orderDayStops<T extends { scheduledTime?: string; lat?: number; 
 // between the stops before and after it, so no other stop moves. Returns
 // null when the day has no timed stops with a location to fit it between.
 export function placeStopInDay<T extends { id?: string; scheduledTime?: string; lat?: number; lng?: number }>(
-  day: T[], stop: { lat: number; lng: number }, opts: { gapAfterLast?: number; leadBeforeFirst?: number } = {},
+  day: T[], stop: { lat: number; lng: number }, opts: { gapAfterLast?: number; leadBeforeFirst?: number; keepFirst?: boolean; keepLast?: boolean } = {},
 ): { index: number; time: string } | null {
   const ordered = orderDayStops(day.filter(j => timeToMinutes(j.scheduledTime) != null));
   const placed = ordered.filter(j => typeof j.lat === "number" && typeof j.lng === "number");
   if (placed.length === 0) return null;
   const d = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) => haversineMiles(a.lat, a.lng, b.lat, b.lng);
   let best = 0, bestCost = Infinity;
+  // keepFirst / keepLast: the day's first / last stop is locked there, so
+  // the new stop can't go in front of / behind it.
+  const firstOk = opts.keepFirst ? 1 : 0;
+  const lastOk = opts.keepLast ? placed.length - 1 : placed.length;
   for (let i = 0; i <= placed.length; i++) {
+    if ((i < firstOk || i > lastOk) && firstOk <= lastOk) continue;
     const prev = placed[i - 1] as any, next = placed[i] as any;
     const cost = (prev ? d(prev, stop) : 0) + (next ? d(stop, next) : 0) - (prev && next ? d(prev, next) : 0);
     if (cost < bestCost - 1e-9) { bestCost = cost; best = i; }

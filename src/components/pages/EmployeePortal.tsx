@@ -5506,9 +5506,9 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
       .catch(() => { /* silently fail — this is a nice-to-have ETA, not critical */ });
   };
 
-  // Route optimization for today's jobs — uses the Maps JS DirectionsService
-  // (optimizeWaypoints) to reorder stops for the shortest total drive, then
-  // hands that order off to a Google Maps URL for actual turn-by-turn nav.
+  // Today's route in the saved order (owner report 2026-12-11: Google used
+  // to reorder the stops). DirectionsService only adds drive times and ETAs,
+  // then the order goes to a Google Maps URL for turn-by-turn nav.
   // Resolves an origin point for the route: fresh GPS fix first (don't rely on
   // the silent background fetch from mount, which may never have resolved if
   // permission was slow/denied), then the employee's saved Home Base address,
@@ -5554,7 +5554,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     }
     if (!settings.googleMapsKey) {
       setRouteLoading(false);
-      toast("No Google Maps key set — opening unoptimized route", "yellow");
+      toast("No Google Maps key set — opening the route in Google Maps", "yellow");
       openPlainMapsRoute(routeStops, origin);
       return;
     }
@@ -5567,7 +5567,10 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
       const waypoints = routeStops.slice(0, -1).map(j => ({ location: j.address, stopover: true }));
       const result: any = await withTimeout(new Promise((resolve, reject) => {
         svc.route(
-          { origin: effectiveOrigin, destination, waypoints, optimizeWaypoints: true, travelMode: gm.TravelMode.DRIVING },
+          // Owner report 2026-12-11: "it decided to redo the route". The day's
+          // order is the one the owner saved (or locked), so Google only
+          // works out drive times; it never reorders the stops.
+          { origin: effectiveOrigin, destination, waypoints, optimizeWaypoints: false, travelMode: gm.TravelMode.DRIVING },
           (res: any, status: string) => status === "OK" && res?.routes?.[0] ? resolve(res) : reject(new Error("DirectionsService status: " + status))
         );
       }), 10000, "Route calculation");
@@ -5596,7 +5599,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
       // always produce a usable result.
       console.warn("Route optimization failed — opening unoptimized route instead:", err);
       setRouteLoading(false);
-      toast("Couldn't optimize the route — opening it in Google Maps instead", "yellow");
+      toast("Couldn't work out drive times — opening the route in Google Maps instead", "yellow");
       openPlainMapsRoute(routeStops, origin);
     }
   };
@@ -8349,7 +8352,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                   </div>
                   <button onClick={optimizeRoute} disabled={routeLoading}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-950/40 hover:bg-blue-900/50 border border-blue-700/40 text-blue-300 text-xs font-semibold transition disabled:opacity-40 flex-shrink-0">
-                    <Route size={12} />{routeLoading ? "Optimizing…" : "Route"}
+                    <Route size={12} />{routeLoading ? "Loading…" : "Route"}
                   </button>
                 </div>
                 {routeInfo && (
