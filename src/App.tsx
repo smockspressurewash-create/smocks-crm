@@ -2725,7 +2725,7 @@ export function App() {
     if ((settings as any).alfredPersonality !== personality) {
       setSettings((s: any) => ({ ...s, alfredPersonality: personality }));
     }
-  }, [personality]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [personality, (settings as any).alfredPersonality]); // eslint-disable-line react-hooks/exhaustive-deps
   const [modelStatus, setModelStatus]                 = usePersistent<ModelStatus>("smocks.modelStatus", {});
   const [googleData, setGoogleData]                   = usePersistent("smocks.googleData", {});
 

@@ -1360,7 +1360,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
 
   const clearChat = () => {
     if (!active) return;
-    replaceMessages([{ id: uid(), role: "alfred", content: getPersonality(active.personality || personality)?.greeting || "Hello! How can I help?", timestamp: Date.now() }]);
+    replaceMessages([{ id: uid(), role: "alfred", content: getPersonality(personality)?.greeting || "Hello! How can I help?", timestamp: Date.now() }]);
     setMenuOpen(false);
     toast("Chat cleared");
   };
@@ -5453,7 +5453,8 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     setLoading(true);
 
     try {
-      const activePersonality = active?.personality || personality;
+      // The owner's chosen style always wins — a chat's own saved style (stamped when it was created) used to override it and flip Alfred back to Drill Sergeant.
+      const activePersonality = personality;
       console.log("[Personality] active personality for this send:", activePersonality);
       const memByCat: Record<string, string[]> = memory.reduce((acc: Record<string, string[]>, m: any) => { const k = m.category || "general"; (acc[k] = acc[k] || []).push(m.text); return acc; }, {});
       // BUG FIX — jobs kept getting scheduled a full year off (e.g. the
@@ -5642,7 +5643,8 @@ CUSTOMER TEXTING — PER-CUSTOMER SETTINGS ARE REAL, NOT ADVISORY: a customer's 
 NAME MATCHING: if a tool result comes back with "error": "Customer not found" or "Employee not found" and includes a "suggestions" array, ask the user "Do you mean [name], or [name]?" using those exact suggested names — never ask a generic clarifying question like "who do you mean?" when real candidate names are available.
 
 UNDO REQUESTS: if the owner says "undo that", "undo it", "delete those", "change them back", "what did you do", "what did you just do", or similar — this works across sessions, not just the current conversation: an action from 5 minutes ago or from yesterday is still undoable as long as nothing since has already reversed it. "What did you do" / "what have you done recently" → USE list_recent_actions and answer from its real results, don't guess from memory of this conversation alone (a new session has no memory of an earlier one, but the action history does). "Undo that" for a single recent thing, or "undo those"/"delete those" for a batch (e.g. several jobs just created from screenshots) — if you're not sure exactly what "those" refers to or how many, call list_recent_actions first to see what's actually there. Either way, do NOT call undo_last_action immediately: first confirm exactly what you're about to reverse in plain English ("Wait — you want me to undo scheduling that job for Sarah on 2026-09-30?", or for a batch, name the count and what they are — "Wait — you want me to undo all 5 jobs you just had me create from those screenshots?"). Only once they confirm, call undo_last_action (pass count for a batch). If they say no, or clarify they meant something else, don't call it.`;
-      const baseSystemPrompt = getPersonality(activePersonality).systemPrompt + dateContext + memoryContext + crossChannelContext + voiceSandboxContext + businessContext + workOrderStyleContext + vacationContext + googleStatus + voiceModeContext + fileContext;
+      const styleOverride = `\n\nSTYLE RIGHT NOW: ${getPersonality(activePersonality).name}. Earlier replies in this conversation may be in a different personality — do NOT imitate their tone, vocabulary or formatting. Answer in the ${getPersonality(activePersonality).name} voice described above only.`;
+      const baseSystemPrompt = getPersonality(activePersonality).systemPrompt + styleOverride + dateContext + memoryContext + crossChannelContext + voiceSandboxContext + businessContext + workOrderStyleContext + vacationContext + googleStatus + voiceModeContext + fileContext;
       const systemPrompt = baseSystemPrompt + toolHint;
       // BUG FIX (root cause, not another pattern-match) — a non-tool-capable
       // model (OpenRouter's free tier) was STILL being handed the full
@@ -6707,7 +6709,7 @@ ${pdfText}` }
     inputRef.current?.focus();
   };
 
-  const cur: any = getPersonality(active?.personality || personality) || { name: "Alfred", color: "from-red-600 to-red-900", icon: Bot };
+  const cur: any = getPersonality(personality) || { name: "Alfred", color: "from-red-600 to-red-900", icon: Bot };
   const CurIcon = cur.icon || Bot;
 
   // CRASH FIX (companion to App.tsx's alfred_conversations sync) — updatedAt
@@ -6870,8 +6872,8 @@ ${pdfText}` }
               {personalities.map((p: any) => {
                 const k = p.id;
                 const Icon = p.icon;
-                const a = (active?.personality || personality) === k;
-                return <button key={k} onClick={() => { console.log("[Personality] switched to", k); setPersonality(k); if (active) updateActive({ personality: k }); }} className={"flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] transition border " + (a ? "bg-gradient-to-r " + p.color + " border-red-500/50" : "bg-white/5 hover:bg-white/10 border-transparent text-white/60")}>{Icon && <Icon size={10} />}{p.name}</button>;
+                const a = (personality) === k;
+                return <button key={k} onClick={() => { console.log("[Personality] switched to", k); setPersonality(k); if (active) updateActive({ personality: k }); toast?.("Alfred style: " + p.name, "green"); }} className={"flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] transition border " + (a ? "bg-gradient-to-r " + p.color + " border-red-500/50" : "bg-white/5 hover:bg-white/10 border-transparent text-white/60")}>{Icon && <Icon size={10} />}{p.name}</button>;
               })}
             </div>
           </div>
@@ -7552,7 +7554,7 @@ ${pdfText}` }
                 </div>
               </div>
               <div className="text-xs font-semibold text-white/60 uppercase tracking-widest">Alfred — Voice Mode</div>
-              <div className="text-[10px] text-white/35 mt-1">{getPersonality(active?.personality || personality).name} · free browser voice{voiceMuted ? " · muted" : ""}</div>
+              <div className="text-[10px] text-white/35 mt-1">{getPersonality(personality).name} · free browser voice{voiceMuted ? " · muted" : ""}</div>
             </div>
 
             {/* Mic orb — breathing glow keyed off the live state color, a
