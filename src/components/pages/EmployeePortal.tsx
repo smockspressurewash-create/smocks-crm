@@ -2613,6 +2613,14 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
             <CreditCard size={16} />{chargingOnFile ? "Charging…" : `Charge card on file${(customer as any).savedPaymentMethodLabel ? ` (${(customer as any).savedPaymentMethodLabel})` : ""}`}
           </button>
         )}
+        {/* Say why there's no charge button instead of showing nothing (Will
+            2026-12-11, 14:52: "I'm clicking on it and there's nothing"). */}
+        {!isPreview && job.status === "completed" && String(job.paymentStatus || "").toLowerCase() !== "paid"
+          && effPerms.can_process_payments && !!settings?.stripePublishableKey && !(customer?.stripeCustomerId && customer?.savedPaymentMethodId) && (
+          <div className="rounded-2xl border border-yellow-700/40 bg-yellow-950/30 p-3 text-xs text-yellow-200" data-trash-no-card>
+            No card is linked to {customer?.firstName || "this customer"}, so it can't be charged from here. Link it in Trash Cans → Settings → "Find their saved cards in Stripe" (add their Stripe email to the customer if it isn't found), then reopen this stop.
+          </div>
+        )}
         <button onClick={() => (onComplete ? onComplete() : onBack())} data-trash-back className={bigBtn + " bg-green-900/30 border border-green-700/30 text-green-300"}>
           <ChevronLeft size={15} />Back to stops
         </button>
