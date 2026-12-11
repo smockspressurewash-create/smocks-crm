@@ -1811,7 +1811,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
                 return <div className="rounded-xl border border-white/10 bg-black/30 p-2.5 space-y-1.5 text-[11px]" data-link-cards-result>
                   <div className="text-white/70">Found a saved card for {found.length} customer{found.length !== 1 ? "s" : ""} (checked {cardLink.stripeCustomers} Stripe customers).</div>
                   <div className="max-h-40 overflow-y-auto space-y-0.5">{found.map((x: any) => <div key={x.customerId} className="text-white/60">{x.saved ? "✓ " : ""}{x.name} — {x.label}{x.exp ? ` (exp ${x.exp})` : ""} · {by[x.matchedBy] || x.matchedBy}</div>)}</div>
-                  {missing.length > 0 && <div className="text-yellow-300/80">No card found for: {missing.map((x: any) => x.name + (x.status === "ambiguous" ? " (two Stripe customers with that name)" : "")).join(", ")}</div>}
+                  {missing.length > 0 && <div className="text-yellow-300/80">No card found for: {missing.map((x: any) => x.name + (x.status === "ambiguous" ? " (two Stripe customers with that name)" : x.status === "no_card" ? " (in Stripe, but no card there)" : " (no Stripe customer with the same email, phone or name)")).join(", ")}</div>}
                   {found.some((x: any) => !x.saved) && <GBtn className="!text-xs" disabled={cardLinkBusy} onClick={() => linkCards(true)} data-link-cards-apply>Link {found.filter((x: any) => !x.saved).length} card{found.filter((x: any) => !x.saved).length !== 1 ? "s" : ""}</GBtn>}
                 </div>;
               })()}

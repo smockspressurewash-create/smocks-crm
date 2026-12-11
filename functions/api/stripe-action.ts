@@ -445,20 +445,35 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       for (const c of crm) {
         const name = `${c.firstName || ""} ${c.lastName || ""}`.trim();
         if (c.savedPaymentMethodId) { results.push({ customerId: c.id, name, status: "already_linked" }); continue; }
-        let pool = c.stripeCustomerId ? stripeCusts.filter(s => s.id === c.stripeCustomerId) : [];
-        let matchedBy = c.stripeCustomerId ? "already linked to Stripe" : "";
-        if (!pool.length && em(c.email)) { pool = stripeCusts.filter(s => em(s.email) === em(c.email)); matchedBy = "email"; }
-        if (!pool.length && ph(c.phone).length === 10) { pool = stripeCusts.filter(s => ph(s.phone) === ph(c.phone)); matchedBy = "phone"; }
-        if (!pool.length && nm(name)) { pool = stripeCusts.filter(s => nm(s.name) === nm(name)); matchedBy = "name"; }
-        if (!pool.length) { results.push({ customerId: c.id, name, status: "no_stripe_customer" }); continue; }
-        const withCards: { sc: any; card: any }[] = [];
-        for (const sc of pool.slice(0, 5)) {
-          const cards = await cardsOf(sc.id);
-          if (!cards.length) continue;
-          const def = sc.invoice_settings?.default_payment_method;
-          const card = cards.find((p: any) => p.id === def) || [...cards].sort((a: any, b: any) => (b.created || 0) - (a.created || 0))[0];
-          withCards.push({ sc, card });
+        // Try each way of finding them in turn, and move on to the next when
+        // the Stripe customers found have no card. Will (2026-12-11): James
+        // Samuel, David Weksberg and Lori Beaver showed "no card" though
+        // Stripe had cards: a customer linked to an empty Stripe customer
+        // (or sharing an email with one) stopped the search there.
+        const ways: [string, (s: any) => boolean][] = [];
+        if (c.stripeCustomerId) ways.push(["already linked to Stripe", s => s.id === c.stripeCustomerId]);
+        if (em(c.email)) ways.push(["email", s => em(s.email) === em(c.email)]);
+        if (ph(c.phone).length === 10) ways.push(["phone", s => ph(s.phone) === ph(c.phone)]);
+        if (nm(name)) ways.push(["name", s => nm(s.name) === nm(name)]);
+        let matchedBy = "";
+        let foundAny = false;
+        let withCards: { sc: any; card: any }[] = [];
+        for (const [by, test] of ways) {
+          const pool = stripeCusts.filter(test);
+          if (!pool.length) continue;
+          foundAny = true;
+          matchedBy = by;
+          withCards = [];
+          for (const sc of pool.slice(0, 5)) {
+            const cards = await cardsOf(sc.id);
+            if (!cards.length) continue;
+            const def = sc.invoice_settings?.default_payment_method;
+            const card = cards.find((p: any) => p.id === def) || [...cards].sort((a: any, b: any) => (b.created || 0) - (a.created || 0))[0];
+            withCards.push({ sc, card });
+          }
+          if (withCards.length) break;
         }
+        if (!foundAny) { results.push({ customerId: c.id, name, status: "no_stripe_customer" }); continue; }
         if (!withCards.length) { results.push({ customerId: c.id, name, status: "no_card", matchedBy }); continue; }
         if (withCards.length > 1 && matchedBy === "name") { results.push({ customerId: c.id, name, status: "ambiguous", matchedBy, count: withCards.length }); continue; }
         const { sc, card } = withCards[0];
