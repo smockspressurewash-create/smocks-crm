@@ -464,6 +464,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   const [cascadePrompt, setCascadePrompt] = useState<{ minutes: number } | null>(null);
   const [cascadeSending, setCascadeSending] = useState(false);
   const [chargingFee, setChargingFee] = useState(false);
+  const [chargingOnFile, setChargingOnFile] = useState(false);
   // ITEM 7 — on-site checkout: charging the job total to a card on file.
   const [chargingCardNow, setChargingCardNow] = useState(false);
   // FEATURE — "employees should be able to add multiple cards, set a
@@ -2594,9 +2595,28 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
           </button>
         </div>
       ) : (
+        <>
+        {/* Will (2026-12-11): "There is no button that says charge card on
+            file when I open the stop". A finished stop that wasn't charged
+            can be charged to the saved card right here (lib/autoCharge.ts). */}
+        {!isPreview && job.status === "completed" && String(job.paymentStatus || "").toLowerCase() !== "paid"
+          && effPerms.can_process_payments && !!settings?.stripePublishableKey && customer?.stripeCustomerId && customer?.savedPaymentMethodId && (
+          <button disabled={chargingOnFile} data-trash-charge-on-file
+            onClick={async () => {
+              if (chargingOnFile) return;
+              if (!window.confirm(`Charge ${customer.firstName || "this customer"}'s card on file ${fmt(jobPriceWithTax(job, settings).total)}?`)) return;
+              setChargingOnFile(true);
+              try { await chargeOnFinish({ job, customer, settings, saveJob: (_id: string, p: any) => onUpdateJob(p), toast, manual: true }); }
+              finally { setChargingOnFile(false); }
+            }}
+            className={bigBtn + " bg-emerald-700 hover:bg-emerald-600 text-white"}>
+            <CreditCard size={16} />{chargingOnFile ? "Charging…" : `Charge card on file${(customer as any).savedPaymentMethodLabel ? ` (${(customer as any).savedPaymentMethodLabel})` : ""}`}
+          </button>
+        )}
         <button onClick={() => (onComplete ? onComplete() : onBack())} data-trash-back className={bigBtn + " bg-green-900/30 border border-green-700/30 text-green-300"}>
           <ChevronLeft size={15} />Back to stops
         </button>
+        </>
       )}
       {textOpen && trashActive && (
         <div className="rounded-2xl bg-white/5 border border-white/15 p-3 space-y-2" data-trash-text-box>
