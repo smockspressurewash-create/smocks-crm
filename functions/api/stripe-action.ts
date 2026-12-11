@@ -463,6 +463,14 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
         const crmToks = toks(name);
         const crmLast = toks(c.lastName).slice(-1)[0] || crmToks.slice(-1)[0] || "";
         const crmFirsts = toks(c.firstName).length ? toks(c.firstName) : crmToks.slice(0, -1);
+        // Two people on one customer ("Lori Beaver/Dave Bitting", Will
+        // 2026-12-11): match either person's own name in Stripe.
+        const people = nm(name).split(/\s*(?:\/|&|and)\s*/).map(x => x.trim()).filter(Boolean);
+        if (people.length > 1) {
+          const lastOfAll = toks(people[people.length - 1]).slice(-1)[0] || "";
+          const full = people.map(x => (toks(x).length === 1 && lastOfAll ? `${x} ${lastOfAll}` : x)).map(nm);
+          ways.push(["one person's name", s => full.includes(nm(s.name))]);
+        }
         if (crmLast && crmFirsts.length) ways.push(["similar name", s => {
           const t = toks(s.name);
           if (t.length < 2 || t[t.length - 1] !== crmLast) return false;
@@ -489,7 +497,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
         }
         if (!foundAny) { results.push({ customerId: c.id, name, status: "no_stripe_customer" }); continue; }
         if (!withCards.length) { results.push({ customerId: c.id, name, status: "no_card", matchedBy }); continue; }
-        if (withCards.length > 1 && (matchedBy === "name" || matchedBy === "similar name")) { results.push({ customerId: c.id, name, status: "ambiguous", matchedBy, count: withCards.length }); continue; }
+        if (withCards.length > 1 && (matchedBy === "name" || matchedBy === "similar name" || matchedBy === "one person's name")) { results.push({ customerId: c.id, name, status: "ambiguous", matchedBy, count: withCards.length }); continue; }
         const { sc, card } = withCards[0];
         const label = `${String(card.card?.brand || "card").replace(/^./, (m: string) => m.toUpperCase())} •••• ${card.card?.last4 || ""}`.trim();
         const row = { customerId: c.id, name, status: "match", matchedBy, stripeCustomerId: sc.id, paymentMethodId: card.id, label, exp: card.card ? `${card.card.exp_month}/${String(card.card.exp_year).slice(-2)}` : "" };
