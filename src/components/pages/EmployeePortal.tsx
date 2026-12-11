@@ -1,5 +1,5 @@
 ﻿import React, { useState, useEffect, useRef } from "react";
-import { jobTaxSplit } from "../../lib/jobWrite";
+import { jobTaxSplit, tolerantJobWrite } from "../../lib/jobWrite";
 import { saveShiftDay, fetchShiftDays, shiftHoursByDay, extraShiftHours, isNetworkError, type ShiftDay } from "../../lib/shiftLog";
 import { queueClockChange, mergedPendingPatch, replayClockChanges, pendingClockChanges } from "../../lib/offlineClock";
 import {
@@ -5410,6 +5410,17 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
           return { queuedOffline: true };
         }
         if (result?.error) {
+          // A column this database doesn't have yet (owner report 2026-12-11:
+          // "Could not find the 'lunchStartAt' column" on Finish): leave just
+          // that column out and save the rest. The core retry below still
+          // listed lunchStartAt, so it failed the same way.
+          const dropped: string[] = [];
+          const tol = await tolerantJobWrite(patch as any, x => (supabase as any).from("jobs").update(x).eq("id", jobId).select("id"), cols => dropped.push(...cols));
+          if (!tol?.error && Array.isArray(tol?.data) && tol.data.length > 0) {
+            const lost = dropped.filter(k => (patch as any)[k] != null);
+            if (lost.length) toast?.("Saved, but these didn't save: " + lost.join(", ") + " — tell the office", "yellow");
+            return tol;
+          }
           console.warn("[updateJob] full patch failed:", result.error.message, "— retrying core fields only");
           const core: any = {};
           CORE_JOB_COLUMNS.forEach(k => { if ((patch as any)[k] !== undefined) core[k] = (patch as any)[k]; });

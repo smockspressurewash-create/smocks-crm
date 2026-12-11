@@ -844,6 +844,17 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           return { ...result, error: result?.error || new Error("0 rows matched") };
         }
         if (result?.error) {
+          // A column this database doesn't have yet (owner report 2026-12-11:
+          // "Could not find the 'lunchStartAt' column" on Finish): leave just
+          // that column out and save the rest. The core retry below still
+          // listed lunchStartAt, so it failed the same way.
+          const dropped: string[] = [];
+          const tol = await tolerantJobWrite(patch, x => (supabase as any).from("jobs").update(x).eq("id", jid).select("id"), cols => dropped.push(...cols));
+          if (!tol?.error && Array.isArray(tol?.data) && tol.data.length > 0) {
+            const lost = dropped.filter(k => (patch as any)[k] != null);
+            if (lost.length) toast?.("Saved, but these didn't save: " + lost.join(", ") + " — tell the office", "yellow");
+            return tol;
+          }
           console.warn("[ownerUpdateJob] full patch failed:", result.error.message, "— retrying core fields only");
           const core: any = {};
           OWNER_CORE_JOB_COLUMNS.forEach(k => { if ((patch as any)[k] !== undefined) core[k] = (patch as any)[k]; });
