@@ -455,6 +455,20 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
         if (em(c.email)) ways.push(["email", s => em(s.email) === em(c.email)]);
         if (ph(c.phone).length === 10) ways.push(["phone", s => ph(s.phone) === ph(c.phone)]);
         if (nm(name)) ways.push(["name", s => nm(s.name) === nm(name)]);
+        // Same last name and a shared first name, for names written
+        // differently in each place (Will 2026-12-11: still "no card" for
+        // customers whose cards are under their name in Stripe, e.g. a CRM
+        // name like "David/Tiffany Weksberg" vs "David Weksberg" in Stripe).
+        const toks = (s: any) => nm(s).split(/[^a-z']+/).filter(Boolean);
+        const crmToks = toks(name);
+        const crmLast = toks(c.lastName).slice(-1)[0] || crmToks.slice(-1)[0] || "";
+        const crmFirsts = toks(c.firstName).length ? toks(c.firstName) : crmToks.slice(0, -1);
+        if (crmLast && crmFirsts.length) ways.push(["similar name", s => {
+          const t = toks(s.name);
+          if (t.length < 2 || t[t.length - 1] !== crmLast) return false;
+          const sf = t.slice(0, -1);
+          return sf.some(f => crmFirsts.some(g => g === f || (f.length >= 3 && g.length >= 3 && (g.startsWith(f) || f.startsWith(g)))));
+        }]);
         let matchedBy = "";
         let foundAny = false;
         let withCards: { sc: any; card: any }[] = [];
@@ -475,7 +489,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
         }
         if (!foundAny) { results.push({ customerId: c.id, name, status: "no_stripe_customer" }); continue; }
         if (!withCards.length) { results.push({ customerId: c.id, name, status: "no_card", matchedBy }); continue; }
-        if (withCards.length > 1 && matchedBy === "name") { results.push({ customerId: c.id, name, status: "ambiguous", matchedBy, count: withCards.length }); continue; }
+        if (withCards.length > 1 && (matchedBy === "name" || matchedBy === "similar name")) { results.push({ customerId: c.id, name, status: "ambiguous", matchedBy, count: withCards.length }); continue; }
         const { sc, card } = withCards[0];
         const label = `${String(card.card?.brand || "card").replace(/^./, (m: string) => m.toUpperCase())} •••• ${card.card?.last4 || ""}`.trim();
         const row = { customerId: c.id, name, status: "match", matchedBy, stripeCustomerId: sc.id, paymentMethodId: card.id, label, exp: card.card ? `${card.card.exp_month}/${String(card.card.exp_year).slice(-2)}` : "" };
