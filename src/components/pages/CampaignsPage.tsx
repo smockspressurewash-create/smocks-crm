@@ -71,6 +71,7 @@ import { BulkPhotoUpload } from "../ui/BulkPhotoUpload";
 import { ReviewToGraphic } from "../ui/ReviewToGraphic";
 import { ABTestPanel } from "../ui/ABTestPanel";
 import { CampaignScheduler } from "../ui/CampaignScheduler";
+import { CampaignEditModal } from "../ui/CampaignEditModal";
 import { PinSettings } from "../ui/PinSettings";
 import { ServiceCatalogSection } from "../ui/ServiceCatalogSection";
 import { TemplateEditor } from "../ui/TemplateEditor";
@@ -165,6 +166,7 @@ export function CampaignsPage({ campaigns = [], setCampaigns, setCustomers, cust
   const [sendProgress, setSendProgress] = useState(null); // { sent, failed, total }
   const [preview, setPreview] = useState(null);
   const [scheduleTime, setScheduleTime] = useState("");
+  const [editing, setEditing] = useState<any>(null);
 
   const twilioConfigured = !!(settings.twilioSid && settings.twilioToken && settings.twilioFrom);
   // ISSUE 34 (round 3) — "connected" used to mean only "credentials are
@@ -643,15 +645,18 @@ export function CampaignsPage({ campaigns = [], setCampaigns, setCustomers, cust
       </div>}
 
       {tab === "scheduled" && <div className="space-y-3">
-        {campaigns.length ? campaigns.map(c => <Glass key={c.id} className="p-4 hover:border-red-600/50">
-          <div className="flex items-start justify-between gap-4 mb-3 flex-wrap">
+        {campaigns.length ? campaigns.map(c => { const went = c.status === "sent" || c.status === "sending" || !!c.sentAt; return <Glass key={c.id} className="p-4 hover:border-red-600/50">
+          <div role="button" tabIndex={0} onClick={() => setEditing(c)} onKeyDown={e => { if (e.key === "Enter") setEditing(c); }} className="flex items-start justify-between gap-4 mb-3 flex-wrap cursor-pointer">
             <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 mb-1"><Badge tone={c.ch === "email" ? "gray" : "green"}>{c.ch}</Badge><Badge tone="yellow">{c.status}</Badge><span className="text-xs text-white/50">{c.createdAt}</span></div>
-              {c.subject && <div className="font-semibold text-sm">{c.subject}</div>}
-              <div className="text-xs text-white/60 line-clamp-2 mt-1">{c.body.slice(0, 120)}...</div>
+              <div className="flex items-center gap-2 mb-1 flex-wrap"><Badge tone={c.ch === "email" ? "gray" : "green"}>{c.ch}</Badge><Badge tone="yellow">{c.status}</Badge><span className="text-xs text-white/50">{c.createdAt}</span></div>
+              {c.name && <div className="font-semibold text-sm">{c.name}</div>}
+              {c.subject && c.subject !== c.name && <div className="text-xs text-white/70">{c.subject}</div>}
+              <div className="text-xs text-white/60 line-clamp-2 mt-1">{(c.body || "").slice(0, 120)}...</div>
+              {c.status === "scheduled" && c.sendAt && <div className="text-[11px] text-yellow-300 mt-1">Goes out {new Date(c.sendAt).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>}
+              <div className="text-[11px] text-red-400 mt-1 inline-flex items-center gap-1"><Edit size={11} />{went ? "Tap to copy into a new campaign" : "Tap to edit"}</div>
             </div>
             <div className="text-right">
-              <div className="text-2xl font-bold text-red-400">{c.recipientCount}</div>
+              <div className="text-2xl font-bold text-red-400">{c.recipientCount ?? (c.matches || []).length}</div>
               <div className="text-xs text-white/50">recipients</div>
             </div>
           </div>
@@ -670,7 +675,8 @@ export function CampaignsPage({ campaigns = [], setCampaigns, setCustomers, cust
               ))}
             </div>
           )}
-        </Glass>) : <div className="text-center py-16 text-white/40">No campaigns yet</div>}
+        </Glass>; }) : <div className="text-center py-16 text-white/40">No campaigns yet</div>}
+        {editing && <CampaignEditModal campaign={editing} customers={customers} setCampaigns={setCampaigns} onClose={() => setEditing(null)} toast={toast} />}
       </div>}
 
       {/* Re-engagement Sequences — AUDIT FIX (mobile round 10): these used to

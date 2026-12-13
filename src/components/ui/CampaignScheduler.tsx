@@ -58,7 +58,7 @@ export function CampaignScheduler({ matches, body, subj, ch, canSend, sending, l
       </div>}
       <GBtn onClick={() => {
         if (schedMode === "later" && schedDate) {
-          const scheduled = { id: uid(), name: "Campaign " + schedDate, ch, body, subj, matches: (matches || []).map(c => c.id), sendAt: schedDate + "T" + schedTime, status: "scheduled", createdAt: today() };
+          const scheduled = { id: uid(), name: "Campaign " + schedDate, ch, body, subj, subject: ch === "email" ? subj : "", matches: (matches || []).map(c => c.id), recipientCount: (matches || []).length, sendAt: schedDate + "T" + schedTime, status: "scheduled", createdAt: today() };
           setCampaigns(prev => [scheduled, ...prev]);
         } else {
           launch();
