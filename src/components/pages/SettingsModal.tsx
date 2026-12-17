@@ -2585,6 +2585,7 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
               {([
                 ["arrivalTextCustomer", "Text the customer when we arrive", "\"Hi Sam, we've arrived and are getting started!\""],
                 ["arrivalTextOwner", "Text me when the crew arrives", f.myPhone ? `Goes to ${f.myPhone}` : "Add Your Mobile # in Settings first"],
+                ["arrivalEmailOwner", "Email me when the crew arrives", "Turn off both of these to get only the app notification"],
               ] as const).map(([key, label, hint]) => (
                 <div key={key} className="flex items-center justify-between p-3 bg-black/40 border border-red-900/20 rounded-xl mb-2">
                   <div className="flex-1 min-w-0 pr-3"><div className="text-sm font-medium">{label}</div><div className="text-[10px] text-white/50">{hint}</div></div>

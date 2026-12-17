@@ -722,7 +722,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     textOwner(`📍 Crew arrived at ${customer ? customer.firstName + " " + customer.lastName : job.address}${job.scheduledTime ? ` (scheduled ${job.scheduledTime})` : ""}`, "arrival")
       .catch((e: any) => console.warn("[Arrival] owner text failed:", e?.message));
     const ownerEmail = (settings as any)?.myEmail || (settings as any)?.companyEmail;
-    if (ownerEmail) {
+    if (ownerEmail && (settings as any)?.arrivalEmailOwner !== false) {
       const ownerHtml = emailShell(settings, "Crew Arrived", `<p>${customer ? customer.firstName + " " + customer.lastName : job.address} — technician has arrived on site.</p><p>Address: ${job.address}</p>`);
       sendOwnerGmailOnly(settings as any, ownerEmail, `Arrived — ${job.address}`, ownerHtml).catch((e: any) => console.warn("[Arrival] owner notify failed:", e?.message));
     }
@@ -6991,7 +6991,8 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
     textOwner(`📍 ${myEmployee.firstName} arrived at ${cust ? cust.firstName + " " + cust.lastName : job.address}${job.scheduledTime ? ` (scheduled ${job.scheduledTime})` : ""}`, "arrival")
       .catch((e: any) => console.warn("[Arrival] owner text failed:", e?.message));
     const ownerEmail = (settings as any)?.myEmail || (settings as any)?.companyEmail;
-    if (!ownerEmail) return;
+    // Settings → Notifications → "Email me when the crew arrives" (on unless turned off).
+    if (!ownerEmail || (settings as any)?.arrivalEmailOwner === false) return;
     const html = emailShell(settings, "Crew Arrived", `<p>${myEmployee.firstName} ${myEmployee.lastName} has arrived at a job:</p><ul><li><b>Address:</b> ${job.address}</li>${cust ? `<li><b>Customer:</b> ${cust.firstName} ${cust.lastName}</li>` : ""}<li><b>Time:</b> ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</li></ul>`);
     // AUDIT FIX — was sendEmail() (Resend-capable) with its failure fully
     // swallowed. CLAUDE.md is explicit: field-portal sends must use
