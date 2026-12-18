@@ -174,19 +174,31 @@ export const pushToOwnerDevices = async (
   env: Record<string, string>,
   ownerId: string,
   payload: { title: string; body: string; url?: string; tag?: string }
-): Promise<void> => {
+): Promise<number> => {
+  // Returns how many of the owner's devices accepted the push (0 = nobody
+  // will see it), so callers can fall back to a text. Subscriptions the push
+  // service says are gone (404/410) are deleted so the count stays honest.
   const key = env?.SUPABASE_SERVICE_ROLE_KEY;
-  if (!key || !env.VAPID_PRIVATE_KEY || !ownerId) return;
+  if (!key || !env.VAPID_PRIVATE_KEY || !ownerId) return 0;
+  let delivered = 0;
   try {
     const res = await fetch(`https://boaqaihymgmrhnjtiqrs.supabase.co/rest/v1/push_subscriptions?owner_id=eq.${encodeURIComponent(ownerId)}&employee_id=is.null&select=endpoint,p256dh,auth`, {
       headers: { apikey: key, Authorization: `Bearer ${key}` },
     });
     const subs = await res.json().catch(() => []);
-    if (!Array.isArray(subs)) return;
+    if (!Array.isArray(subs)) return 0;
     for (const sub of subs) {
-      await sendWebPush({ endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth }, payload, OWNER_PUSH_VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY, env.VAPID_SUBJECT || "mailto:support@crewboss.app").catch(() => null);
+      const r = await sendWebPush({ endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth }, payload, OWNER_PUSH_VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY, env.VAPID_SUBJECT || "mailto:support@crewboss.app").catch(() => null);
+      if (r?.ok) delivered++;
+      else if (r?.gone) {
+        await fetch(`https://boaqaihymgmrhnjtiqrs.supabase.co/rest/v1/push_subscriptions?owner_id=eq.${encodeURIComponent(ownerId)}&endpoint=eq.${encodeURIComponent(sub.endpoint)}`, {
+          method: "DELETE", headers: { apikey: key, Authorization: `Bearer ${key}` },
+        }).catch(() => null);
+      }
     }
+    if (!subs.length) console.warn("[webPush] owner", ownerId, "has no push devices saved — turn on notifications in the app");
   } catch (e: any) {
     console.warn("[webPush] owner push failed:", e?.message);
   }
+  return delivered;
 };

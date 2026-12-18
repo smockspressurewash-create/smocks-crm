@@ -1056,6 +1056,9 @@ export interface AppSettings {
   notifyLowStock?: boolean;
   notifyMaintenance?: boolean;
   notifyWeather?: boolean;
+  // Text the owner's phone for every customer text (off: only when no device got the push).
+  notifyInboxSms?: boolean;
+  arrivalEmailOwner?: boolean;
   autoPostCompletedJobs?: boolean;
   instaBridge?: boolean;
   reviewShowcaseMinRating?: number;

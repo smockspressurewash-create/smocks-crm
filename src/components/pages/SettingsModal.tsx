@@ -2572,7 +2572,8 @@ export function SettingsModal({ open, onClose, settings, setSettings, jobs = [],
               { k: "notifyOverdue",     label: "Overdue invoice reminders", desc: "Ping me on payments past due" },
               { k: "notifyLowStock",    label: "Low chemical stock",      desc: "Alert when stock hits reorder level" },
               { k: "notifyMaintenance", label: "Vehicle maintenance due", desc: "Warn at 5k mi / 90 days since oil change" },
-              { k: "notifyWeather",     label: "Weather risk alerts",     desc: "Flag scheduled jobs on high-rain days" }
+              { k: "notifyWeather",     label: "Weather risk alerts",     desc: "Flag scheduled jobs on high-rain days" },
+              { k: "notifyInboxSms",    label: "Text me when a customer texts", desc: "You always get an app notification. With this on you also get a text every time; off, you get a text only when the notification couldn't reach your phone." }
             ].map(n => <div key={n.k} className="flex items-center justify-between p-3 bg-black/40 border border-red-900/20 rounded-xl">
               <div className="flex-1 min-w-0 pr-3"><div className="text-sm font-medium">{n.label}</div><div className="text-[10px] text-white/50">{n.desc}</div></div>
               <button onClick={() => setF({ ...f, [n.k]: !f[n.k] })} className={"transition " + (f[n.k] ? "text-red-400" : "text-white/30")}>{f[n.k] ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}</button>

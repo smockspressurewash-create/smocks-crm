@@ -185,6 +185,10 @@ interface ResolvedOwnerSettings {
   customerAgentEnabled: boolean;
   customerPerms: AlfredCustomerPerms;
   timeZone: string;
+  // Settings → Notifications → "Text me when a customer texts" — on: every
+  // customer text is also forwarded to myPhone. Off (default): forwarded
+  // only when the push reached none of the owner's devices.
+  notifyInboxSms: boolean;
 }
 
 const shapeSettings = (row: any, data: any): ResolvedOwnerSettings => ({
@@ -251,6 +255,7 @@ const shapeSettings = (row: any, data: any): ResolvedOwnerSettings => ({
   customerAgentEnabled: customerAgentConfig(data).enabled !== false,
   customerPerms: resolveCustomerPerms(data),
   timeZone: typeof data?.timeZone === "string" && data.timeZone ? data.timeZone : "America/New_York",
+  notifyInboxSms: data?.notifyInboxSms === true,
 });
 
 const fetchAppSettings = async (env: Record<string, string>, toNumber: string): Promise<ResolvedOwnerSettings> => {
@@ -549,7 +554,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
     const isStop = STOP_WORDS.includes(body);
     const isStart = START_WORDS.includes(body);
     const resolved = await fetchAppSettings(context.env, params.To || "");
-    const { companyName, keyword, ownerId, myPhone, alfredExtraPhones, alfredExtraPhoneRoles, alfredSmsEnabled, modelPriority, activeModel, openaiKey, googleProviderToken, googleTokenExpiresAt, testModeEnabled, alfredPersonality, owmKey, weatherLocation, companyAddress, alfredVoiceReplies, myEmail, alfredCapabilities, vacationMode, alfredAutonomyLevel, customerAgentEnabled, customerPerms, timeZone } = resolved;
+    const { companyName, keyword, ownerId, myPhone, alfredExtraPhones, alfredExtraPhoneRoles, alfredSmsEnabled, modelPriority, activeModel, openaiKey, googleProviderToken, googleTokenExpiresAt, testModeEnabled, alfredPersonality, owmKey, weatherLocation, companyAddress, alfredVoiceReplies, myEmail, alfredCapabilities, vacationMode, alfredAutonomyLevel, customerAgentEnabled, customerPerms, timeZone, notifyInboxSms } = resolved;
     // BUG FIX (integration audit 2026-11-13) — when the number this text was
     // sent TO matches no business, ownerId was null and everything below ran
     // anyway: signature check skipped, customer search across every business,
@@ -1064,16 +1069,50 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       // open — this is what shows up on the owner's phone lock screen when
       // it isn't. Fire-and-forget within this same background task; never
       // lets a push failure affect the actual SMS/Inbox logging above.
-      if (ownerId && !alreadyHave) {
+      // Never alert the owner about their own texts (Alfred off, or a
+      // number in "Numbers allowed to text Alfred"): replying to the alert
+      // would alert again.
+      if (ownerId && !alreadyHave && !authorizedPhones.includes(fromDigits)) {
         const pushContactLabel = match ? `${match.firstName || ""} ${match.lastName || ""}`.trim() || from : from;
         // BUG FIX (integration audit 2026-11-13) — this called /api/send-push
         // with no login, and send-push now requires one, so new-text pushes
         // never arrived. Send directly with the service role key instead.
-        await pushToOwnerDevices(context.env as Record<string, string>, ownerId, {
+        const pushed = await pushToOwnerDevices(context.env as Record<string, string>, ownerId, {
           title: `New text from ${pushContactLabel}`,
           body: newMsg.body || "New message",
           url: "/#/inbox", tag: "inbox-" + msgId,
         });
+        // FEATURE (owner request 2026-12-17) — "make sure Will gets a
+        // notification or text whenever a client texts the business number."
+        // A push can silently reach nobody (app never installed to the Home
+        // Screen, notifications off, subscription expired), so text the
+        // owner's own phone when no device took the push, or always when
+        // Settings → "Text me when a customer texts" is on. Not for STOP/
+        // START/opt-in/confirm replies, at most one per contact per 10
+        // minutes, never to the business number itself, and not logged to
+        // the Inbox (it would land in the owner's own Alfred thread).
+        const ownerDigits = normalizePhoneDigits(myPhone);
+        const lastIn = existingThread && Array.isArray(existingThread.messages)
+          ? existingThread.messages.filter((m: any) => m?.dir === "in" && typeof m?.ts === "number").reduce((mx: number, m: any) => Math.max(mx, m.ts), 0)
+          : 0;
+        const coolingDown = lastIn > 0 && Date.now() - lastIn < 10 * 60 * 1000;
+        if ((notifyInboxSms || pushed === 0) && ownerDigits.length === 10 && ownerDigits !== normalizePhoneDigits(twilioFrom)
+            && !isStop && !isStart && !isOptInKeyword && !isConfirm && !coolingDown && twilioSid && twilioToken && twilioFrom) {
+          context.waitUntil((async () => {
+            // Crew texting the business number aren't customers.
+            const emps = await fetch(`${SUPABASE_URL}/rest/v1/employees?select=phone${ownerFilter}`, { headers: authHeaders }).then(r => r.ok ? r.json() : []).catch(() => []);
+            if (Array.isArray(emps) && emps.some((e: any) => e?.phone && normalizePhoneDigits(e.phone) === fromDigits)) return;
+            const preview = (newMsg.body || "New message").replace(/\s+/g, " ").slice(0, 120);
+            const alert = `CrewBoss: new text from ${pushContactLabel}: "${preview}" Reply in the CrewBoss Inbox, not to this text.`;
+            const acct = await twilioAccountSid(twilioSid, twilioToken);
+            const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${acct}/Messages.json`, {
+              method: "POST",
+              headers: { Authorization: "Basic " + btoa(`${twilioSid}:${twilioToken}`), "Content-Type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({ To: "+1" + ownerDigits, From: twilioFrom, Body: alert }).toString(),
+            }).catch(() => null);
+            if (!r || !r.ok) console.error("[TwilioSmsWebhook] owner new-text alert failed:", r ? await r.text().catch(() => "") : "network");
+          })());
+        }
       }
     } catch (e: any) {
       console.error("[TwilioSmsWebhook] failed to persist inbound message to inbox_threads:", e?.message);
