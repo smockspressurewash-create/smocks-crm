@@ -1,6 +1,6 @@
 // auto-extracted from Crew Boss OS monolith
 import { TaxSplitNote } from "./SalesTaxControl";
-import { jobTaxSplit, taxOf } from "../../lib/jobWrite";
+import { jobTaxSplit, taxOf, tolerantJobWrite } from "../../lib/jobWrite";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   LayoutDashboard, Users, FileText, Briefcase, Bot, BarChart3,
@@ -2435,7 +2435,17 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
           customer={c}
           settings={settings}
           ownerId={ownerId}
-          saveJob={(id, patch) => Promise.resolve(updateJob(id, patch))}
+          // AUDIT FIX (2026-12-17) — updateJob returns nothing on the Jobs,
+          // Calendar and Crew pages, so a failed save still showed "Marked
+          // paid" and texted the customer a receipt. Save here and confirm a
+          // row changed before markJobPaidByHand carries on.
+          saveJob={async (id, patch) => {
+            const r: any = await tolerantJobWrite(patch, row => (supabase as any).from("jobs").update(row).eq("id", id).select("id"));
+            if (r?.error) return r;
+            if (!Array.isArray(r?.data) || r.data.length === 0) return { error: new Error("the server didn't confirm the change") };
+            updateJob(id, patch);
+            return r;
+          }}
           toast={toast}
           onClose={() => setMarkPaidOpen(false)}
         />

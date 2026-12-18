@@ -5011,8 +5011,17 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
         // shapes, so the fix is to just always fetch everything and let that
         // filter do its job, rather than trying to out-guess it with a
         // narrower server-side query that can silently short-circuit.
-        const { data: allData } = await (supabase as any).from("jobs").select("*");
-        let data: any[] = Array.isArray(allData) ? allData : [];
+        // AUDIT FIX (2026-12-17) — one select returns at most 1,000 rows,
+        // and every trash visit is its own job row, so past 1,000 the crew
+        // silently lost random stops. Read every page.
+        const allData: any[] = [];
+        for (let from = 0; from < 200000; from += 1000) {
+          const { data: page, error: pageErr } = await (supabase as any).from("jobs").select("*").order("id", { ascending: true }).range(from, from + 999);
+          if (pageErr || !Array.isArray(page)) break;
+          allData.push(...page);
+          if (page.length < 1000) break;
+        }
+        let data: any[] = allData;
 
         // BLOCKER 2 (mobile round 7) — casing-normalize every job row coming
         // out of Supabase (loggedHours/clockInAt/etc can fold to lowercase —
