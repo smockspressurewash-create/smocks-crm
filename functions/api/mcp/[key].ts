@@ -19,7 +19,26 @@ const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 // Tools that make no sense from Claude: Claude picks its own model.
-const HIDDEN_TOOLS = new Set(["switch_ai_model"]);
+// AUDIT FIX (2026-12-17) — approvals, autonomy and vacation mode stay with
+// the owner (app or text). Exposed here, Claude could queue an action and
+// approve it itself, or switch Alfred to "manage everything", possibly
+// steered by text it read in a customer message or email.
+const HIDDEN_TOOLS = new Set(["switch_ai_model", "approve_pending_action", "decline_pending_action", "set_autonomy_level", "set_vacation_mode"]);
+
+// AUDIT FIX (2026-12-17) — text-Alfred refuses more than 3 one-off texts per
+// turn, but every connector call built fresh settings, so the count started
+// at 0 each time and Claude could text the whole list one by one, skipping
+// the draft-and-approve bulk step. Count one-off texts per business over 10
+// minutes instead. Kept in this worker's memory (best effort: a cold start
+// resets it), which still blocks the one-call-per-customer loop.
+const DIRECT_TEXT_TOOLS = new Set(["text_customer", "text_phone_number"]);
+const recentDirectTexts = new Map<string, number[]>();
+const directTextsInWindow = (ownerId: string) => {
+  const cut = Date.now() - 10 * 60 * 1000;
+  const list = (recentDirectTexts.get(ownerId) || []).filter(t => t > cut);
+  recentDirectTexts.set(ownerId, list);
+  return list;
+};
 const READ_ONLY = /^(list_|get_|search_|filter_|find_|check_|recall$|customers_missing_info$)/;
 
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), {
@@ -34,13 +53,16 @@ export const sha256Hex = async (text: string): Promise<string> => {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
 };
 
+// Returns null for "no such key", throws when the lookup itself failed, so a
+// database hiccup isn't reported as a dead link (the owner would make a new
+// link for nothing).
 const findOwnerByKey = async (key: string, serviceRoleKey: string): Promise<string | null> => {
   if (!/^[A-Za-z0-9_-]{30,100}$/.test(key)) return null;
   const hash = await sha256Hex(key);
   const res = await fetch(`${SUPABASE_URL}/rest/v1/owner_secrets?claude_connector_key_hash=eq.${hash}&select=owner_id&limit=1`, {
     headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}` },
   }).catch(() => null);
-  if (!res?.ok) return null;
+  if (!res?.ok) throw new Error("lookup failed");
   const rows: any = await res.json().catch(() => []);
   return Array.isArray(rows) && rows[0]?.owner_id ? rows[0].owner_id : null;
 };
@@ -113,7 +135,9 @@ export const onRequest = async (context: { request: Request; env: Env; params: {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
 
   const key = String(context.params.key || "");
-  const ownerId = await findOwnerByKey(key, env.SUPABASE_SERVICE_ROLE_KEY);
+  let ownerId: string | null;
+  try { ownerId = await findOwnerByKey(key, env.SUPABASE_SERVICE_ROLE_KEY); }
+  catch { return json(rpcError(null, -32002, "CrewBoss is having trouble right now. Try again in a minute; your connector link is fine."), 503); }
   if (!ownerId) return json(rpcError(null, -32001, "This CrewBoss connector link is not valid or was turned off. Make a new one in CrewBoss Settings → Alfred → Connect your Claude."), 404);
 
   let body: any;
@@ -156,11 +180,14 @@ export const onRequest = async (context: { request: Request; env: Env; params: {
         }
         const { ctx } = await getCtx();
         let out: any;
+        const isDirectText = DIRECT_TEXT_TOOLS.has(name);
+        if (isDirectText) ctx.directSendsThisTurn = directTextsInWindow(ownerId).length;
         try {
           out = await runOwnerAgentTool(ctx, name, p.arguments && typeof p.arguments === "object" ? p.arguments : {});
         } catch (e: any) {
           out = { error: e?.message || "Tool failed" };
         }
+        if (isDirectText && !(out && typeof out === "object" && out.error)) directTextsInWindow(ownerId).push(Date.now());
         const isError = !!(out && typeof out === "object" && out.error);
         return rpcResult(msg.id, {
           content: [{ type: "text", text: typeof out === "string" ? out : JSON.stringify(out) }],
