@@ -222,6 +222,8 @@ const withTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> =
     new Promise<T>((_, reject) => setTimeout(() => reject(new Error(label + " timed out")), ms)),
   ]);
 
+const SHOW_EXTRA_JOB_SECTIONS = false;
+
 export function JobDetailModal({ jobId, job, onClose, customers = [], employees = [], updateJob, toast, gToken = "", settings = {} as any, setSettings, estimates = [], setEstimates = (() => {}) as any, onPortal = (_id: string) => {}, ownerId = "", services = [] as any[] }: { jobId: any; job: any; onClose: any; customers?: any[]; employees?: any[]; updateJob: any; toast: any; gToken?: string; settings?: any; setSettings?: any; estimates?: any[]; setEstimates?: any; onPortal?: (id: string) => void; ownerId?: string; services?: any[] }) {
   const [commNote, setCommNote] = useState("");
   const [sendingInvoice, setSendingInvoice] = useState(false);
@@ -2153,6 +2155,11 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
           </div>}
         </Glass>
 
+        {/* Will (2026-12-18): "From the work orders can we delete the job
+            costing, communication, and payment & completion sections. It's
+            just too much." Hidden, not deleted: saved data stays on the job.
+            Flip SHOW_EXTRA_JOB_SECTIONS to bring them back. */}
+        {SHOW_EXTRA_JOB_SECTIONS && <>
         {/* Job Costing & Profitability */}
         <Glass className="p-3 !bg-black/40">
           <div className="text-xs text-white/60 uppercase tracking-wider mb-3 flex items-center gap-1"><DollarSign size={10} />Job Costing & Profitability</div>
@@ -2318,6 +2325,7 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
             </div>
           </label>
         </Glass>
+        </>}
 
         {/* Client Sign-Off */}
         <Glass className={"p-3 " + (job.signOff ? "!bg-green-950/20 !border-green-700/40" : "!bg-black/40")}>
