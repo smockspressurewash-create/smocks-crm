@@ -577,6 +577,44 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
   // FIX 7 — invoices are stored as estimates with invoiced:true, so deleting
   // one removes it from the shared `estimates` table (both locally and
   // server-side, else the next cross-device poll just re-fetches it).
+  // Will (2026-12-18): "in the invoicing there was no way to actually edit
+  // the invoices." Opens the same builder quotes use and saves over the same
+  // invoice (same id, so the customer's pay link shows the new amounts). A
+  // paid invoice can't be changed.
+  const [editingInv, setEditingInv] = useState<any>(null);
+  const openEditInvoice = (inv: any) => {
+    if (inv.paidAt) { toast?.("This invoice is already paid, so it can't be changed.", "yellow"); return; }
+    setViewing(null);
+    setEditingInv(inv);
+  };
+  const saveInvoiceEdit = async (est: any) => {
+    const orig = editingInv;
+    if (!orig) return;
+    const fields = ["customerId", "lineItems", "subtotal", "discount", "discounts", "depositRequired", "depositType", "depositMandatory", "tax", "total", "validUntil", "terms", "notes", "internalNote"];
+    const patch: any = {};
+    for (const f of fields) if (f in est && (f in orig || est[f] != null)) patch[f] = est[f] ?? null;
+    setEditingInv(null);
+    setEstimates((prev: any[]) => prev.map(x => x.id === orig.id ? { ...x, ...patch } : x));
+    let r: any;
+    try { r = await (supabase as any).from("estimates").update(patch).eq("id", orig.id).select("id"); }
+    catch (err: any) { r = { error: { message: err?.message || "no connection" } }; }
+    if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) {
+      setEstimates((prev: any[]) => prev.map(x => x.id === orig.id ? orig : x));
+      toast?.("Changes didn't save — " + (r?.error?.message || "the server didn't confirm it") + ". The invoice is unchanged; try again.", "red");
+      return;
+    }
+    // Keep the job's price in step with its invoice.
+    if (orig.jobId && (Number(orig.total) !== Number(est.total) || Number(orig.tax || 0) !== Number(est.tax || 0))) {
+      const tax = Math.max(0, Number(est.tax) || 0);
+      const base = Math.max(0, (Number(est.subtotal) || 0) - (Number(est.discount) || 0));
+      const jobPrice: any = { amount: Number(est.total) || 0, tax, taxRate: tax > 0 && base > 0 ? Math.round(tax / base * 10000) / 100 : 0 };
+      setJobs((prev: any[]) => prev.map((j: any) => j.id === orig.jobId ? { ...j, ...jobPrice } : j));
+      tolerantJobWrite(jobPrice, x => (supabase as any).from("jobs").update(x).eq("id", orig.jobId).select("id"))
+        .then((jr: any) => { if (jr?.error || !jr?.data?.length) toast?.("Invoice saved, but its job's price didn't update.", "red"); })
+        .catch(() => toast?.("Invoice saved, but its job's price didn't update.", "red"));
+    }
+    toast?.("Invoice updated ✓ — their pay link shows the new amount. Tap Send reminder to let them know.", "green");
+  };
   const deleteInvoice = async (inv: any) => {
     if (!(await confirmAsync({ message: `Permanently delete invoice #${(inv.id || "").toUpperCase()}? This can't be undone.`, confirmLabel: "Delete Invoice" }))) return;
     setEstimates(estimates.filter(e => e.id !== inv.id));
@@ -714,6 +752,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
   return (
     <div className="space-y-4">
       {ConfirmDialog}
+      <EstimateBuilder open={!!editingInv} onClose={() => setEditingInv(null)} customers={customers} services={services} settings={settings} editing={editingInv} onSave={(est: any) => saveInvoiceEdit(est)} />
       {/* Header + New Invoice (FEATURE 7) */}
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-lg font-bold">Invoices</h2>
@@ -883,6 +922,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                           const w = window.open("","_blank"); if(w){w.document.write(html);w.document.close();}
                         }} title="Download PDF" className="p-1.5 rounded-lg hover:bg-white/10 text-white/60 hover:text-white"><Download size={12} /></button>
                         {!inv.paidAt && <>
+                          <button onClick={() => openEditInvoice(inv)} title="Edit invoice" aria-label="Edit invoice" className="p-1.5 rounded-lg hover:bg-white/10 text-white/60 hover:text-white"><Edit size={12} /></button>
                           <button onClick={() => sendReminder(inv)} title="Send reminder" className="p-1.5 rounded-lg hover:bg-yellow-900/30 text-white/60 hover:text-yellow-400"><Send size={12} /></button>
                           <button onClick={() => { setPayMethodFor(inv); setPayMethod("Cash"); setPayReceipt(true); }} title="Mark paid" className="p-1.5 rounded-lg hover:bg-green-900/30 text-white/60 hover:text-green-400"><CheckCircle size={12} /></button>
                         </>}
@@ -1055,6 +1095,7 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
                 ><Undo2 size={11} className="inline mr-1" />Refund</GBtn>
                 <GBtn variant="ghost" onClick={() => { markUnpaid(viewing.id); setViewing({ ...viewing, paidAt: null }); }}><Undo2 size={12} className="inline mr-1.5" />Unpaid</GBtn>
               </>}
+              {!viewing.paidAt && <GBtn variant="ghost" onClick={() => openEditInvoice(viewing)}><Edit size={12} className="inline mr-1.5" />Edit</GBtn>}
               <GBtn variant="danger" onClick={() => deleteInvoice(viewing)}><Trash2 size={12} className="inline mr-1.5" />Delete</GBtn>
             </div>
           </div>;

@@ -2613,10 +2613,20 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
             const byName = await findCustomerFresh({ customerId: inputs.customerId, customerName: inputs.customerName });
             if (byName) {
               sc = byName;
-              est = estimates.filter(x => x.customerId === byName.id && x.status === "pending").sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))[0] || null;
+              // Will (2026-12-18): "when I asked Alfred to send invoices, it
+              // actually just sent two quotes." Without an id this only ever
+              // picked a pending QUOTE. invoice:true picks their newest unpaid
+              // invoice instead.
+              est = (inputs.invoice
+                ? estimates.filter(x => x.customerId === byName.id && (x as any).invoiced && !x.paidAt)
+                : estimates.filter(x => x.customerId === byName.id && x.status === "pending" && !(x as any).invoiced)
+              ).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))[0] || null;
             }
           }
-          if (!est) return { error: "No matching pending estimate found — create one first with create_estimate." };
+          if (!est) return { error: inputs.invoice ? "That customer has no unpaid invoice. Create one with create_invoice, then send it." : "No matching pending estimate found — create one first with create_estimate." };
+          // An invoice goes out worded as an invoice with a pay button, never as a quote to sign.
+          const isInv = !!(est as any).invoiced;
+          const docWord = isInv ? "invoice" : "estimate";
           if (!sc) sc = customers.find(x => x.id === est.customerId);
           if (!sc) return { error: "Customer not found for this estimate." };
           const channel = inputs.channel || "both";
@@ -2625,7 +2635,8 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           const errs: string[] = [];
           if ((channel === "email" || channel === "both") && sc.email) {
             try {
-              await sendEmail(settings, { to: sc.email, subject: "Your Crew Boss estimate", body: emailShell(settings,"Your Estimate", `<p>Hi ${sc.firstName}, here's your estimate for ${fmt(est.total)}.</p>` + emailButton("View & Sign Estimate", link)) });
+              const co = settings?.companyName || "Crew Boss";
+              await sendEmail(settings, { to: sc.email, subject: `Your ${co} ${docWord}`, body: emailShell(settings, isInv ? "Your Invoice" : "Your Estimate", `<p>Hi ${sc.firstName}, here's your ${docWord} for ${fmt(est.total)}.</p>` + emailButton(isInv ? "View & Pay Invoice" : "View & Sign Estimate", link)) });
               sentEmail = true;
             } catch (e: any) { errs.push("email: " + e.message); }
           }
@@ -2635,7 +2646,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
             errs.push("sms: " + sc.firstName + " has opted out of texts");
           } else if ((channel === "sms" || channel === "both") && sc.phone) {
             try {
-              const smsBody = `Hi ${sc.firstName}! Your Crew Boss estimate for ${fmt(est.total)} is ready: ${link}`;
+              const smsBody = `Hi ${sc.firstName}! Your ${settings?.companyName || "Crew Boss"} ${docWord} for ${fmt(est.total)} is ready${isInv ? " to pay" : ""}: ${link}`;
               await twilioSend(settings, sc.phone, smsBody);
               sentSms = true;
               // Every other outbound-SMS tool in this file (text_customer,
@@ -2654,8 +2665,8 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
             .then((r: any) => { if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) console.warn("[AlfredTool send_estimate] sentAt write failed:", r?.error?.message || "matched 0 rows"); })
             .catch((e: any) => console.warn("[AlfredTool send_estimate] sentAt write threw:", e?.message));
           setEstimates((prev: any[]) => prev.map(x => x.id === est.id ? { ...x, sentAt, sendChannel: channel } : x));
-          toast("Alfred sent the quote to " + sc.firstName + (errs.length ? " (partial)" : ""));
-          return { success: true, estimateId: est.id, customer: sc.firstName + " " + sc.lastName, sentEmail, sentSms, warnings: errs.length ? errs : undefined };
+          toast("Alfred sent the " + (isInv ? "invoice" : "quote") + " to " + sc.firstName + (errs.length ? " (partial)" : ""));
+          return { success: true, sent: isInv ? "invoice" : "quote", estimateId: est.id, customer: sc.firstName + " " + sc.lastName, sentEmail, sentSms, warnings: errs.length ? errs : undefined };
         }
         case "schedule_job": {
           console.log("[AlfredTool schedule_job] inputs from model — customerId:", inputs?.customerId, "date:", inputs?.date);
@@ -4859,8 +4870,8 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     },
     {
       name: "send_estimate",
-      description: "Send an existing estimate/quote to its customer via email and/or SMS with a link to view and sign it. Use right after create_estimate if the user asked to 'send' or 'quote' the customer, or when asked to send an already-existing pending estimate.",
-      input_schema: { type: "object", properties: { estimateId: { type: "string", description: "Optional — if omitted, sends the customer's most recent pending estimate" }, customerId: { type: "string" }, customerName: { type: "string" }, channel: { type: "string", enum: ["email", "sms", "both"] } } }
+      description: "Send an existing quote OR invoice to its customer via email and/or SMS (an invoice goes out with a pay link, a quote with a sign link). Use right after create_estimate or create_invoice, passing the returned id as estimateId. For 'send the invoice' without an id, set invoice:true so it sends their newest unpaid invoice, never a quote. If the job is finished and has no invoice yet, call create_invoice first.",
+      input_schema: { type: "object", properties: { invoice: { type: "boolean", description: "true when the owner asked to send an INVOICE (bill), not a quote" }, estimateId: { type: "string", description: "Optional — if omitted, sends the customer's most recent pending estimate" }, customerId: { type: "string" }, customerName: { type: "string" }, channel: { type: "string", enum: ["email", "sms", "both"] } } }
     },
     {
       name: "schedule_job",

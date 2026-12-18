@@ -332,7 +332,7 @@ export function EstimateBuilder({ open, onClose, customers = [], services = [], 
   };
 
   return (
-    <Modal open={open} onClose={onClose} title={editing ? "Edit Quote" : "Build Estimate"} maxW="max-w-3xl">
+    <Modal open={open} onClose={onClose} title={editing ? (editing.invoiced ? "Edit Invoice" : "Edit Quote") : "Build Estimate"} maxW="max-w-3xl">
       <div className="space-y-4">
         <div className="grid md:grid-cols-2 gap-3">
           <div><label className="text-xs text-white/60 mb-1 block">Customer</label><CustomerPicker customers={customers} value={cid} onChange={id => { setCid(id); setSelectedAddressId("primary"); setSaveError(""); }} /></div>

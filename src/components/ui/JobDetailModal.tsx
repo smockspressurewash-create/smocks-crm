@@ -2327,6 +2327,25 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
         </Glass>
         </>}
 
+        {/* Will (2026-12-18): "there's no way for me to change a work order
+            into an invoice... at the bottom, say complete work order, turn into
+            an invoice." Marks the job done and opens the invoice to review and
+            send (same preview as Send Invoice on a finished job). */}
+        {job.status !== "completed" && job.status !== "cancelled" && (
+          <GBtn
+            className="w-full !py-2.5 !text-sm"
+            onClick={() => {
+              const c = customers.find(x => x.id === job.customerId);
+              if (!c?.email && !c?.phone) { toast("No contact info for this customer. Add email or phone first.", "red"); return; }
+              updateJob(jobId, { status: "completed", completedAt: new Date().toISOString() });
+              toast(((job as any).workOrder || (job as any).isWorkOrder ? "Work order" : "Job") + " marked complete. Review the invoice and tap Send.", "green");
+              setShowInvoicePreview(true);
+            }}
+          >
+            <CheckCircle size={14} className="inline mr-1.5" />Complete &amp; Invoice
+          </GBtn>
+        )}
+
         {/* Client Sign-Off */}
         <Glass className={"p-3 " + (job.signOff ? "!bg-green-950/20 !border-green-700/40" : "!bg-black/40")}>
           <div className="flex items-center justify-between mb-2">
