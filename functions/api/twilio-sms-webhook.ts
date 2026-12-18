@@ -850,7 +850,16 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       const withDeadline = <T,>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
         Promise.race([p, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
 
-      context.waitUntil(
+      // BUG FIX (Alfred audit 2026-12-17, Will: "my Alfred isn't working",
+      // texts got no reply at all) — Cloudflare keeps waitUntil work alive
+      // only ~30s after the response is sent, but this chain allowed 45s
+      // per model call, 85s overall and a 100s watchdog. Any reply needing
+      // a tool step or two was killed mid-way: no reply, no error, no log.
+      // Now: hold Twilio's request open up to 10s (Twilio waits 15s) so
+      // quick replies finish inside it, then the ~30s waitUntil window
+      // covers the rest. The watchdog fires at 36s, inside that window, so
+      // the owner always gets SOMETHING back.
+      const alfredWork = (
         withDeadline(
           resolveIncomingText(params, bodyRaw, twilioSid, twilioToken, { ...(modelKeys || {}), openai: (modelKeys || {}).openai || openaiKey }, (context.env as any).AI, context.env.SUPABASE_SERVICE_ROLE_KEY, ownerId)
             .then((text) => isTranscriptionFailureNote(text) ? text : runAlfredSmsAgent(ctx, modelKeys, modelPriority, activeModel, from, text))
@@ -858,8 +867,8 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
               console.error("[TwilioSmsWebhook] Alfred SMS agent failed:", e?.message);
               return "Sorry, something went wrong on my end — try texting again.";
             }),
-          100000,
-          "Sorry, that took too long and I had to stop — try again, maybe as a couple of shorter texts instead of one big one."
+          36000,
+          "Sorry, that took too long and I had to stop. Check the app to see what got done, then try again as a couple of shorter texts."
         ).then(async (reply) => {
           // FEATURE — free voice-memo replies. "always" mode voices every
           // reply; "ask" mode only voices this one if the owner's OWN
@@ -876,6 +885,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
           // proven text path first makes total silence structurally
           // impossible regardless of what the free TTS/MMS step does.
           const textRes = await sendAlfredSms(ctx, from, reply);
+          if (!textRes.ok) console.error("[TwilioSmsWebhook] Twilio refused Alfred's reply:", textRes.error);
           // BUG FIX — "I send Alfred a voice memo and never get one back."
           // "ask" mode tested VOICE_REQUEST_PHRASES against bodyRaw — but a
           // real inbound voice memo has an EMPTY Body (Twilio sends the
@@ -911,6 +921,8 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
           return sendAlfredSms(ctx, from, "Sorry, something went wrong sending my reply — try again.").catch(() => {});
         })
       );
+      context.waitUntil(alfredWork);
+      await Promise.race([alfredWork, new Promise((resolve) => setTimeout(resolve, 10000))]);
       return twiml();
     }
 

@@ -3654,7 +3654,10 @@ CRITICAL — NEVER INVENT A CUSTOMER: only call create_customer with a name the 
   // A hard wall-clock budget, checked before every round/model, means we
   // always bail out with SOMETHING (built from stepLog) well before that
   // ceiling, instead of gambling the entire reply on finishing in time.
-  const overallDeadline = Date.now() + 85_000;
+  // 30s, not 85s: the webhook's outer watchdog fires at 36s and Cloudflare
+  // stops background work ~40s after the text arrives. Past that nothing
+  // gets sent at all, so stop early and reply with what got done.
+  const overallDeadline = Date.now() + 30_000;
 
   // Try each configured provider in priority order — a failure (bad key,
   // provider outage, timeout) falls through to the next one instead of
@@ -3696,9 +3699,9 @@ CRITICAL — NEVER INVENT A CUSTOMER: only call create_customer with a name the 
       // call so a stuck round fails fast and falls over to the next model
       // instead of the SMS just never arriving with no clue why.
       const controller = new AbortController();
-      // 45s, not 12s: a reply that carries 50 jobs in one tool call takes
-      // a while to write.
-      const abortTimer = setTimeout(() => controller.abort(), 45000);
+      // Up to 25s (a reply carrying 50 jobs takes a while to write), but
+      // never past the overall deadline, which Cloudflare enforces for real.
+      const abortTimer = setTimeout(() => controller.abort(), Math.max(5000, Math.min(25000, overallDeadline - Date.now())));
       try {
         const result = await Promise.race([
           callSmsModel(modelKey, apiKey, promptForSender, convMessages, def.supportsTools ? toolsForSender : []),
