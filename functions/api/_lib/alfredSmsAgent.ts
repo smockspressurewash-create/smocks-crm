@@ -826,6 +826,24 @@ const TOOLS = [
       required: ["jobId", "item"],
     },
   },
+  // AUDIT (2026-12-21) — these existed only in the in-app Alfred, so
+  // texting Alfred and the owner's own Claude couldn't do "knock $50 off
+  // that quote" or "change that job to $300".
+  {
+    name: "get_estimate_breakdown",
+    description: "Full itemized breakdown of a quote or invoice: line items, subtotal, discounts, tax, total, paid or not. Uses the customer's most recent quote/invoice if no estimateId is given.",
+    input_schema: { type: "object", properties: { estimateId: { type: "string" }, customerName: { type: "string" } } },
+  },
+  {
+    name: "apply_discount_to_estimate",
+    description: "Add a discount to an existing unpaid quote or invoice ('knock 10% off', 'take $50 off'). Adds a discount line, keeps the original prices, recomputes the total. Uses the customer's most recent unpaid quote/invoice if no estimateId is given.",
+    input_schema: { type: "object", properties: { estimateId: { type: "string" }, customerName: { type: "string" }, discountType: { type: "string", enum: ["percent", "amount"] }, discountValue: { type: "number" }, label: { type: "string", description: "Shown on the quote/invoice, e.g. 'Loyalty discount'" } }, required: ["discountType", "discountValue"] },
+  },
+  {
+    name: "update_job_price",
+    description: "Change the price of a scheduled job ('change that job to $300'). For quotes/invoices use apply_discount_to_estimate instead.",
+    input_schema: { type: "object", properties: { jobId: { type: "string" }, customerName: { type: "string" }, newAmount: { type: "number" } }, required: ["newAmount"] },
+  },
   {
     name: "update_job_priority",
     description: "Change a job's priority level.",
@@ -1638,7 +1656,7 @@ const fetchGoogleEventsInRange = async (accessToken: string, startIso: string, e
 const SMS_TOOL_CAPABILITY: Record<string, string> = {
   create_customer: "add_customers", attach_file_to_customer: "add_customers", update_customer: "add_customers",
   schedule_job: "schedule_jobs",
-  reschedule_job: "modify_jobs", cancel_job: "modify_jobs", update_job_priority: "modify_jobs", add_checklist_item: "modify_jobs", attach_file_to_job: "modify_jobs",
+  reschedule_job: "modify_jobs", cancel_job: "modify_jobs", update_job_priority: "modify_jobs", update_job_price: "modify_jobs", apply_discount_to_estimate: "create_quotes", add_checklist_item: "modify_jobs", attach_file_to_job: "modify_jobs",
   assign_employee: "manage_crew", request_employee: "manage_crew", respond_to_job_request: "manage_crew",
   // BUG FIX — approve/decline_customer_request used to sit under "Assign
   // Crew", so turning that off also stopped Will from saying yes/no to a
@@ -2131,6 +2149,48 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         });
         if (!res.ok) return { error: (await res.text().catch(() => "")).slice(0, 200) };
         return { success: true, added: input.item, phase };
+      }
+      case "get_estimate_breakdown":
+      case "apply_discount_to_estimate": {
+        const sel = `select=id,customerId,lineItems,subtotal,discount,discounts,tax,total,status,invoiced,paidAt,createdAt${ownerScope(ctx)}`;
+        let est: any = null;
+        if (input.estimateId) est = (await sbGet(ctx, `estimates?id=eq.${encodeURIComponent(input.estimateId)}&${sel}`))[0];
+        else if (input.customerName) {
+          const cust = await findCustomerByName(ctx, input.customerName);
+          if (!cust) return { error: `No customer found matching "${input.customerName}".` };
+          const rows = await sbGet(ctx, `estimates?customerId=eq.${encodeURIComponent(cust.id)}&${sel}`);
+          est = rows.filter((e: any) => name === "get_estimate_breakdown" || (!e.paidAt && e.status !== "rejected"))
+            .sort((a: any, b: any) => (b.createdAt || "").localeCompare(a.createdAt || ""))[0];
+          if (!est) return { error: `${input.customerName} has no ${name === "get_estimate_breakdown" ? "" : "unpaid "}quotes or invoices on file.` };
+        } else return { error: "Need either estimateId or customerName." };
+        if (!est) return { error: "Couldn't find that quote or invoice." };
+        const discTotal = (list: any[], sub: number) => (list || []).reduce((t: number, d: any) => t + Math.max(0, d?.type === "percent" ? sub * (Number(d.value) / 100) : Number(d?.value) || 0), 0);
+        const sub = Number(est.subtotal) || 0;
+        if (name === "get_estimate_breakdown") {
+          return { success: true, estimateId: est.id, isInvoice: !!est.invoiced, status: est.status, paid: !!est.paidAt,
+            lineItems: (est.lineItems || []).map((li: any) => ({ description: li.description, quantity: li.quantity, unitPrice: li.unitPrice, lineTotal: (Number(li.quantity) || 1) * (Number(li.unitPrice) || 0) })),
+            subtotal: sub, discountTotal: discTotal(est.discounts, sub) + (Number(est.discount) || 0), tax: est.tax, total: est.total };
+        }
+        if (est.paidAt) return { error: "That one is already paid, so it can't be discounted. Refund instead if needed." };
+        const value = Number(input.discountValue);
+        if (!(value > 0)) return { error: "discountValue must be more than 0." };
+        if (input.discountType === "percent" && value > 100) return { error: "A percent discount can't be over 100." };
+        const nextDiscounts = [...(Array.isArray(est.discounts) ? est.discounts : []), { id: crypto.randomUUID(), label: input.label || "Discount", type: input.discountType === "percent" ? "percent" : "amount", value }];
+        const newTotal = Math.round(Math.max(0, sub - discTotal(nextDiscounts, sub) - (Number(est.discount) || 0) + (Number(est.tax) || 0)) * 100) / 100;
+        const res = await sbWrite(ctx, `estimates?id=eq.${encodeURIComponent(est.id)}`, "PATCH", { discounts: nextDiscounts, total: newTotal });
+        if (!res.ok) return { error: res.error };
+        if (!Array.isArray(res.data) || res.data.length === 0) return { error: "The discount didn't save (no matching quote for this account)." };
+        return { success: true, estimateId: est.id, isInvoice: !!est.invoiced, oldTotal: est.total, newTotal, note: "Their link shows the new total. Use send_estimate if they should be told." };
+      }
+      case "update_job_price": {
+        const job = await findJob(ctx, { jobId: input.jobId, customerName: input.customerName });
+        if (!job) return { error: "Couldn't find that job." };
+        const amount = Math.round(Math.max(0, Number(input.newAmount)) * 100) / 100;
+        if (!Number.isFinite(amount)) return { error: "newAmount must be a number." };
+        const res = await sbWrite(ctx, `jobs?id=eq.${encodeURIComponent(job.id)}`, "PATCH", { amount });
+        if (!res.ok) return { error: res.error };
+        if (!Array.isArray(res.data) || res.data.length === 0) return { error: "The price didn't save (no matching job for this account)." };
+        return { success: true, jobId: job.id, customer: job.customerName, scheduledDate: job.scheduledDate, newAmount: amount };
       }
       case "update_job_priority": {
         const job = await findJob(ctx, { jobId: input.jobId, customerName: input.customerName });
