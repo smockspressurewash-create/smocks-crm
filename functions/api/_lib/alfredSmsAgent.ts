@@ -674,6 +674,10 @@ const TOOLS = [
         tags: { type: "array", items: { type: "string" }, description: "Free-form tags, e.g. 'VIP', 'gated community', 'first-time customer'" },
         isRecurring: { type: "boolean", description: "true to also set up a recurring schedule from this date forward" },
         recurringFreq: { type: "string", enum: ["weekly", "biweekly", "monthly", "quarterly", "biannual", "annual"], description: "Required when isRecurring is true" },
+        amount: { type: "number", description: "Job price in dollars, if known" },
+        address: { type: "string", description: "Job address if different from the customer's own (e.g. a store location for a work order)" },
+        duration: { type: "number", description: "Expected hours, optional" },
+        title: { type: "string", description: "Short job title, e.g. 'Home Depot Swatara - bird cleanup'" },
       },
       required: ["customerName", "date"],
     },
@@ -1287,6 +1291,7 @@ const TOOLS = [
     input_schema: {
       type: "object",
       properties: {
+        jobId: { type: "string", description: "The job this bills (from list_jobs). Pass it whenever the invoice is for a specific job, so paying the invoice marks that job paid." },
         customerName: { type: "string" },
         description: { type: "string", description: "Single line item description, if not using lineItems" },
         amount: { type: "number", description: "Single line item total, if not using lineItems" },
@@ -1921,7 +1926,13 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
           notes: input.notes || "",
           jobType: input.jobType === "commercial" ? "commercial" : "residential",
           createdAt: new Date().toISOString(),
+          // AUDIT FIX (2026-12-21) — texted jobs had no address or price
+          // (a work order became a $0 job with nowhere to go).
+          address: input.address || cust.address || "",
         };
+        if (Number(input.amount) > 0) job.amount = Number(input.amount);
+        if (Number(input.duration) > 0) job.duration = Number(input.duration);
+        if (input.title) job.title = String(input.title);
         if (input.internalNotes) job.internalNotes = input.internalNotes;
         if (checklist) job.duringChecklist = checklist;
         if (Array.isArray(input.tags) && input.tags.length > 0) job.tags = input.tags;
@@ -2844,10 +2855,20 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         const total = Math.round((subtotal + tax) * 100) / 100;
         const dep = smsDepositFields(input, total);
         if ("error" in dep) return { error: dep.error };
+        // AUDIT FIX (2026-12-21) — the invoice wasn't linked to its job, so
+        // paying it never marked the job paid. Link it when a job is named.
+        let linkJobId: string | null = null;
+        if (input.jobId) {
+          const j = (await sbGet(ctx, `jobs?id=eq.${encodeURIComponent(input.jobId)}&select=id,customerId${ownerScope(ctx)}`))[0];
+          if (!j) return { error: "Couldn't find that job." };
+          if (j.customerId !== cust.id) return { error: "That job belongs to a different customer." };
+          linkJobId = j.id;
+        }
         const row = {
           id: crypto.randomUUID(), customerId: cust.id, lineItems: items, subtotal, discount: 0, depositRequired: 0, tax, total, ...dep,
           status: "approved", createdAt: today(), validUntil: today(), viewed: false, viewedAt: null,
           terms: "Payment due upon receipt.", notes: input.notes || "", invoiced: true, invoicedAt: today(),
+          ...(linkJobId ? { jobId: linkJobId } : {}),
         };
         const res = await sbWrite(ctx, "estimates", "POST", row);
         if (!res.ok) return { error: res.error };

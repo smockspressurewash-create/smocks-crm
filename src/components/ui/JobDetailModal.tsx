@@ -38,6 +38,7 @@ import { supabase } from "../../lib/supabase";
 import { removeCrewEventsForJobs } from "../../lib/calendarSync";
 import { jobPriceWithTax } from "../../lib/salesTax";
 import { chargeOnFinish } from "../../lib/autoCharge";
+import { finishPatch, bookNextVisit } from "../../lib/finishVisit";
 import { Glass } from "./Glass";
 import { GBtn } from "./GBtn";
 import { GInput } from "./GInput";
@@ -658,7 +659,11 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
       const jobSplit = jobTaxSplit(job);
       // Sales tax always on the invoice (lib/salesTax.ts).
       const jobPrice = jobPriceWithTax(job, settings);
-      const newInv = {
+      // AUDIT FIX (2026-12-21) — every Send made a brand-new invoice, so
+      // Complete & Invoice then a resend left two unpaid invoices for one
+      // job. Resend the job's unpaid invoice when it has one.
+      const existingInv: any = (estimates || []).find((e: any) => e.jobId === jobId && e.invoiced && !e.paidAt);
+      const newInv = existingInv || {
         id: uid(),
         customerId: job.customerId,
         lineItems: [{ id: uid(), description: job.notes || job.address || "Service", quantity: 1, unitPrice: jobPrice.subtotal }],
@@ -684,13 +689,15 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
       // the link 404s and the invoice never shows up in InvoicesPage (which
       // reads straight from Supabase), even though this screen shows success.
       console.log("[SendInvoice] inserting new invoice", newInv.id, "amount", newInv.total);
-      const insertResult = await withTimeout<any>((supabase as any).from("estimates").insert(newInv), 10000, "Invoice save");
-      if (insertResult?.error) {
-        console.error("[SendInvoice] estimate insert failed:", insertResult.error.message);
-        throw new Error("Couldn't save invoice — " + insertResult.error.message);
+      if (!existingInv) {
+        const insertResult = await withTimeout<any>((supabase as any).from("estimates").insert(newInv), 10000, "Invoice save");
+        if (insertResult?.error) {
+          console.error("[SendInvoice] estimate insert failed:", insertResult.error.message);
+          throw new Error("Couldn't save invoice — " + insertResult.error.message);
+        }
+        console.log("[SendInvoice] invoice saved to Supabase ✓");
+        setEstimates((prev: any[]) => [...prev, newInv]);
       }
-      console.log("[SendInvoice] invoice saved to Supabase ✓");
-      setEstimates((prev: any[]) => [...prev, newInv]);
       // FIX 17 — #/portal/ID is the employee portal's route, not a customer
       // invoice view; #/estimate/ID is the public no-login pay/sign portal.
       const payLink = `${window.location.origin}${window.location.pathname}#/estimate/${newInv.id}`;
@@ -698,7 +705,7 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
         const html = emailShell(settings,subject, bodyHtml + emailButton("View & Pay Invoice", payLink));
         await withTimeout(sendOwnerGmailOnly(settings as any, c.email, subject, html), 10000, "Invoice email");
       } else {
-        const smsBody = `Hi ${c.firstName}, your invoice for $${(Number(job.amount) || 0).toFixed(2)} is ready: ${payLink}`;
+        const smsBody = `Hi ${c.firstName}, your invoice for $${(Number(newInv.total) || 0).toFixed(2)} is ready: ${payLink}`;
         await withTimeout(twilioSend(settings as any, c.phone!, smsBody), 10000, "Invoice SMS");
         logOutboundSmsToInbox({ contactName: `${c.firstName} ${c.lastName}`, contactPhone: c.phone!, customerId: c.id, body: smsBody }).catch(() => {});
       }
@@ -2331,13 +2338,18 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
             into an invoice... at the bottom, say complete work order, turn into
             an invoice." Marks the job done and opens the invoice to review and
             send (same preview as Send Invoice on a finished job). */}
-        {job.status !== "completed" && job.status !== "cancelled" && (
+        {/* Not for trash stops: they finish on their route, billed per visit. */}
+        {job.status !== "completed" && job.status !== "cancelled" && job.serviceCategory !== "trash_can" && (
           <GBtn
             className="w-full !py-2.5 !text-sm"
             onClick={() => {
               const c = customers.find(x => x.id === job.customerId);
               if (!c?.email && !c?.phone) { toast("No contact info for this customer. Add email or phone first.", "red"); return; }
-              updateJob(jobId, { status: "completed", completedAt: new Date().toISOString() });
+              // AUDIT FIX (2026-12-21) — finish like every other Finish: stop a
+              // running clock and keep its hours, and book a repeating job's
+              // next visit (a monthly work order dropped off the schedule).
+              updateJob(jobId, finishPatch(job));
+              bookNextVisit({ job, toast, ownerId }).catch(() => {});
               toast(((job as any).workOrder || (job as any).isWorkOrder ? "Work order" : "Job") + " marked complete. Review the invoice and tap Send.", "green");
               setShowInvoicePreview(true);
             }}

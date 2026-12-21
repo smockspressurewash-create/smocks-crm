@@ -607,7 +607,9 @@ export function InvoicesPage({ services = [] as any[], estimates = [], setEstima
     if (orig.jobId && (Number(orig.total) !== Number(est.total) || Number(orig.tax || 0) !== Number(est.tax || 0))) {
       const tax = Math.max(0, Number(est.tax) || 0);
       const base = Math.max(0, (Number(est.subtotal) || 0) - (Number(est.discount) || 0));
-      const jobPrice: any = { amount: Number(est.total) || 0, tax, taxRate: tax > 0 && base > 0 ? Math.round(tax / base * 10000) / 100 : 0 };
+      // A job's amount is its price before discounts plus tax; its own
+      // discounts come off when it's billed, so don't take them off twice.
+      const jobPrice: any = { amount: Math.round(((Number(est.subtotal) || 0) + tax) * 100) / 100, tax, taxRate: tax > 0 && base > 0 ? Math.round(tax / base * 10000) / 100 : 0 };
       setJobs((prev: any[]) => prev.map((j: any) => j.id === orig.jobId ? { ...j, ...jobPrice } : j));
       tolerantJobWrite(jobPrice, x => (supabase as any).from("jobs").update(x).eq("id", orig.jobId).select("id"))
         .then((jr: any) => { if (jr?.error || !jr?.data?.length) toast?.("Invoice saved, but its job's price didn't update.", "red"); })

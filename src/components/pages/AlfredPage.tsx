@@ -1483,7 +1483,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
             for (let i = 1; i <= 14 && slots.length < 3; i++) {
               const d = new Date(); d.setDate(d.getDate() + i);
               if (d.getDay() === 0 || d.getDay() === 6) continue;
-              const ds = d.toISOString().slice(0,10);
+              const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
               const dayJobs = nearbyJobs.filter(j => j.scheduledDate === ds);
               const dayLabel = d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
               slots.push({ date: ds, day: dayLabel, nearbyJobs: dayJobs.length });
@@ -1551,7 +1551,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
         for (let i = 1; i <= 21 && slots.length < 3; i++) {
           const d = new Date(); d.setDate(d.getDate() + i);
           if (d.getDay() === 0 || d.getDay() === 6) continue;
-          const ds = d.toISOString().slice(0, 10);
+          const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
           const dayJobs = jobs.filter(j => j.scheduledDate === ds && j.status === "scheduled");
           if (dayJobs.length < 4) slots.push({ date: ds, existing: dayJobs.length, day: d.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" }) });
         }
@@ -2676,6 +2676,9 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           // against the model's ("springfield hoa") would never match. This
           // silently fell through to "Customer not found" for exactly this
           // kind of customer name.
+          // AUDIT FIX (2026-12-21) — with no date this booked 3 days out and
+          // reported success. Ask instead.
+          if (!inputs.date) return { error: "No date given. Ask the owner which day (and time) to book it." };
           const c = await findCustomerFresh({ customerId: inputs.customerId, customerName: inputs.customerName });
           console.log("[AlfredTool schedule_job] customer lookup — searched for:", inputs.customerName || inputs.customerId, "→ found:", c ? c.id + " (" + c.firstName + " " + c.lastName + ")" : "NONE");
           if (!c) {
@@ -3225,6 +3228,9 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
             id: uid(), customerId: c.id, lineItems: items, subtotal, discount: 0, depositRequired: 0, tax, total, ...depInv,
             status: "approved", createdAt: today(), validUntil: daysFromNow(30), viewed: false, viewedAt: null,
             terms: "Payment due upon receipt.", notes: inputs.notes || "", invoiced: true, invoicedAt: today(), owner_id: ownerId,
+            // AUDIT FIX (2026-12-21) — link the job it bills, so paying the
+            // invoice marks the job paid.
+            ...(inputs.jobId && jobs.some((j: any) => j.id === inputs.jobId && j.customerId === c.id) ? { jobId: inputs.jobId } : {}),
           };
           const { data: savedInv, error: invErr } = await withTimeoutRetry<any>(
             () => (supabase as any).from("estimates").insert(newInv).select().single(),
@@ -3232,6 +3238,8 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
           ).catch((e: any) => ({ data: null, error: e }));
           console.log("[AlfredTool create_invoice] Supabase response — data:", savedInv, "error:", invErr);
           if (invErr || !savedInv) return { error: "Failed to create invoice — " + (invErr?.message || "Supabase write did not return a row") };
+          // Into the local list now, so a send_estimate right after finds it.
+          setEstimates((prev: any[]) => prev.some((x: any) => x.id === savedInv.id) ? prev : [...prev, savedInv]);
           toast("Alfred created invoice for " + c.firstName + " · " + fmt(total));
           if (onSpotlight) triggerSpotlight({ page: "invoices", type: "invoice", id: savedInv.id }); else setTimeout(() => onNav("invoices"), 1200);
           return { success: true, invoiceId: savedInv.id, total, customer: c.firstName + " " + c.lastName };
@@ -4926,7 +4934,7 @@ export function AlfredPage({ conversations, setConversations, activeConvId, setA
     {
       name: "create_invoice",
       description: "Create and save an invoice for a customer for a flat amount or itemized line items, optionally with a deposit (depositPercent / depositAmount) — a bill due now (unlike create_estimate, which is a pending quote awaiting approval). After creating it, call send_estimate — pass the returned invoiceId AS send_estimate's estimateId param — to actually deliver it to the customer. Creating alone does not notify the customer.",
-      input_schema: { type: "object", properties: { customerId: { type: "string" }, customerName: { type: "string" }, amount: { type: "number", description: "Flat total if not using itemized lineItems" }, description: { type: "string", description: "Line description when using a flat amount, e.g. 'House wash'" }, lineItems: { type: "array", items: { type: "object", properties: { description: { type: "string" }, quantity: { type: "number" }, unitPrice: { type: "number" } }, required: ["description", "unitPrice"] } }, notes: { type: "string" }, depositPercent: { type: "number", description: "Require a deposit of this % of the total (e.g. 50). Use this OR depositAmount." }, depositAmount: { type: "number", description: "Require a flat dollar deposit. Use this OR depositPercent." }, depositMandatory: { type: "boolean", description: "REQUIRED whenever a deposit is set. true = the customer can only pay the deposit now; false = they choose between the deposit now or paying in full. If the user didn't say, ask them first." } } }
+      input_schema: { type: "object", properties: { jobId: { type: "string", description: "The job this bills. Pass it whenever the invoice is for a specific job, so paying it marks the job paid." },  customerId: { type: "string" }, customerName: { type: "string" }, amount: { type: "number", description: "Flat total if not using itemized lineItems" }, description: { type: "string", description: "Line description when using a flat amount, e.g. 'House wash'" }, lineItems: { type: "array", items: { type: "object", properties: { description: { type: "string" }, quantity: { type: "number" }, unitPrice: { type: "number" } }, required: ["description", "unitPrice"] } }, notes: { type: "string" }, depositPercent: { type: "number", description: "Require a deposit of this % of the total (e.g. 50). Use this OR depositAmount." }, depositAmount: { type: "number", description: "Require a flat dollar deposit. Use this OR depositPercent." }, depositMandatory: { type: "boolean", description: "REQUIRED whenever a deposit is set. true = the customer can only pay the deposit now; false = they choose between the deposit now or paying in full. If the user didn't say, ask them first." } } }
     },
     {
       name: "mark_invoice_paid",
