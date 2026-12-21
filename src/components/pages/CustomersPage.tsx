@@ -265,10 +265,14 @@ export function CustomersPage({ customers = [], setCustomers, estimates = [], jo
         const r = await (supabase as any).from(t).update({ customerId: aId }).eq("customerId", bId).select("id");
         if (r.error) throw new Error(`couldn't move ${t}: ${r.error.message}`);
       }
+      // AUDIT FIX (2026-12-21) — route results were ignored, so a failed
+      // update still deleted the duplicate and the stop fell off its route.
       const routes = await (supabase as any).from("trash_can_routes").select("id,customer_ids").contains("customer_ids", [bId]);
+      if (routes.error) throw new Error("couldn't read trash routes: " + routes.error.message);
       for (const rt of routes.data || []) {
         const ids = Array.from(new Set((rt.customer_ids || []).map((x: string) => x === bId ? aId : x)));
-        await (supabase as any).from("trash_can_routes").update({ customer_ids: ids, updated_at: new Date().toISOString() }).eq("id", rt.id);
+        const ru = await (supabase as any).from("trash_can_routes").update({ customer_ids: ids, updated_at: new Date().toISOString() }).eq("id", rt.id).select("id");
+        if (ru.error || !ru.data?.length) throw new Error("couldn't move the stop on its trash route" + (ru.error ? ": " + ru.error.message : ""));
       }
       const del = await deleteByIds("customers", [bId]);
       if (del.failed) throw new Error(del.error || "couldn't delete the duplicate");

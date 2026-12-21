@@ -14,7 +14,11 @@ export type PromoLike = {
   discountType?: string; discountValue?: number | string;
 };
 
-export const todayISO = () => new Date().toISOString().slice(0, 10);
+// AUDIT FIX (2026-12-21) — was the UTC date, so a coupon stopped working a
+// few hours before its last day ended in Pennsylvania. Business local day
+// (this file also runs on the server, where the clock is UTC).
+export const todayISO = (timeZone = "America/New_York") =>
+  new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 
 export function promoProblem(p: PromoLike | null | undefined, opts: { customerId?: string | null; ownerId?: string | null; today?: string } = {}): string | null {
   if (!p) return "Code not recognized";

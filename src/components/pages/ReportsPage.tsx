@@ -108,7 +108,7 @@ export function ReportsPage({ jobs = [], customers = [], estimates = [], expense
   const cr = total ? Math.round((approved / total) * 100) : 0;
   const totalRev = tfJobs.reduce((s, j) => s + j.amount, 0);
   const todayRev = jobs.filter(j => j.status === "completed" && j.scheduledDate === today()).reduce((s, j) => s + j.amount, 0);
-  const thisWeekStart = (() => { const d = new Date(); d.setDate(d.getDate() - d.getDay()); return d.toISOString().slice(0, 10); })();
+  const thisWeekStart = (() => { const d = new Date(); d.setDate(d.getDate() - d.getDay()); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
   const thisWeekRev = jobs.filter(j => j.status === "completed" && j.scheduledDate >= thisWeekStart).reduce((s, j) => s + j.amount, 0);
   const thisMonthRev = jobs.filter(j => j.status === "completed" && j.scheduledDate?.slice(0, 7) === today().slice(0, 7)).reduce((s, j) => s + j.amount, 0);
   const totalExp = tfExpenses.reduce((s, e) => s + Number(e.amount), 0);

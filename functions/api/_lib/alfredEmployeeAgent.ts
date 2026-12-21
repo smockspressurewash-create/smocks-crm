@@ -54,7 +54,33 @@ const sbGet = async (ctx: Ctx, path: string): Promise<any[]> => {
   return Array.isArray(data) ? data : [];
 };
 const ownerScope = (ctx: Ctx) => (ctx.ownerId ? `&owner_id=eq.${encodeURIComponent(ctx.ownerId)}` : "");
-const shiftDayStr = () => new Date().toISOString().slice(0, 10);
+// AUDIT FIX (2026-12-21) — was the UTC date, so a clock-out by text after
+// ~7pm Eastern landed on tomorrow. Same rule as the app (src/lib/utils.ts
+// shiftDayStr): the business's local day, and before 4am counts as the
+// day before.
+const shiftDayStr = (timeZone = "America/New_York") => {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
+  const get = (t: string) => Number(parts.find(p => p.type === t)?.value || 0);
+  const d = new Date(Date.UTC(get("year"), get("month") - 1, get("day")));
+  if (get("hour") < 4) d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+};
+// Weekly hours and pay read employee_shift_days (migration 0104); a
+// clock-out by text never wrote it, so those hours were left out of pay.
+// One row per employee per shift day; keep the larger total, because a
+// clock-in from the app is backdated to include earlier time that day.
+const saveShiftDay = async (ctx: Ctx, employeeId: string, date: string, hours: number) => {
+  try {
+    const prev = await sbGet(ctx, `employee_shift_days?employee_id=eq.${encodeURIComponent(employeeId)}&date=eq.${date}&select=hours`);
+    const total = Math.max(0, Math.min(24, Math.max(Number(prev[0]?.hours) || 0, hours)));
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/employee_shift_days?on_conflict=employee_id,date`, {
+      method: "POST",
+      headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify({ owner_id: ctx.ownerId, employee_id: employeeId, date, hours: Math.round(total * 100) / 100, last_clock_out: new Date().toISOString(), updated_at: new Date().toISOString() }),
+    });
+    if (!res.ok) console.warn("[AlfredEmployeeAgent] shift day not saved:", (await res.text().catch(() => "")).slice(0, 200));
+  } catch (e: any) { console.warn("[AlfredEmployeeAgent] shift day not saved:", e?.message); }
+};
 
 // Texts a CUSTOMER on the employee's behalf (running-late notices only —
 // see notify_upcoming_customers_running_late). Logged to inbox_threads like
@@ -206,6 +232,7 @@ const executeTool = async (ctx: Ctx, employee: any, name: string, input: Record<
           });
           if (!retry.ok) return { error: (await retry.text().catch(() => "")).slice(0, 200) };
         }
+        if (ctx.ownerId) await saveShiftDay(ctx, employee.id, patch.lastShiftDate, hours);
         return { success: true, hoursWorked: hours };
       }
       case "get_my_hours": {

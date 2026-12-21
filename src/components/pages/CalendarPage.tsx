@@ -244,8 +244,8 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
     const ownedPatch: any = {};
     EMPLOYEE_OWNED_FIELDS.forEach(f => { if ((patch as any)[f] !== undefined) ownedPatch[f] = (patch as any)[f]; });
     if (Object.keys(ownedPatch).length > 0) {
-      (supabase as any).from("jobs").update(ownedPatch).eq("id", jid)
-        .then((result: any) => { if (result?.error) toast?.("Failed to save — " + result.error.message, "red"); })
+      (supabase as any).from("jobs").update(ownedPatch).eq("id", jid).select("id")
+        .then((result: any) => { if (result?.error || !Array.isArray(result?.data) || result.data.length === 0) toast?.("Failed to save — " + (result?.error?.message || "the server didn't confirm it"), "red"); })
         .catch((e: any) => toast?.("Failed to save: " + e?.message, "red"));
     }
     // Crew assignment must reach Supabase immediately rather than waiting on the
@@ -253,13 +253,14 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
     if (patch.crew !== undefined) {
       const crewPatch: any = { crew: patch.crew };
       if (patch.crewAssignedAt !== undefined) crewPatch.crewAssignedAt = patch.crewAssignedAt;
-      (supabase as any).from("jobs").update(crewPatch).eq("id", jid)
+      (supabase as any).from("jobs").update(crewPatch).eq("id", jid).select("id")
         .then((result: any) => {
           // BUG FIX — this had no success branch at all: a working crew save
           // showed nothing, indistinguishable from the click not registering.
           // JobsPage.tsx's own updateJob already toasts on success; this one
           // (reached when editing a job from the Calendar page) didn't match.
           if (result?.error) toast?.("Crew assignment failed to save — " + result.error.message, "red");
+          else if (!Array.isArray(result?.data) || result.data.length === 0) toast?.("Crew assignment didn't save — the server didn't confirm it", "red");
           else toast?.("Crew updated ✓", "green");
         })
         .catch((e: any) => {
@@ -408,10 +409,12 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
     // snapping the job back to where it started. Writing immediately here
     // (same pattern as JobsPage's "Schedule" button, which never had this
     // bug) makes a drag-drop actually stick.
-    (supabase as any).from("jobs").update({ scheduledDate: targetKey }).eq("id", jid)
+    (supabase as any).from("jobs").update({ scheduledDate: targetKey }).eq("id", jid).select("id")
       .then((result: any) => {
-        if (result?.error) {
-          toast?.("Failed to save new date — " + result.error.message, "red");
+        // AUDIT FIX (2026-12-21) — a save the database quietly refused
+        // (0 rows) looked fine until the next refresh snapped the job back.
+        if (result?.error || !Array.isArray(result?.data) || result.data.length === 0) {
+          toast?.("Failed to save new date — " + (result?.error?.message || "the server didn't confirm it"), "red");
           setJobs((prev: any[]) => prev.map(j => j.id === jid ? { ...j, scheduledDate: oldDate } : j));
         }
       })
@@ -466,10 +469,12 @@ export function CalendarPage({ jobs = [], setJobs, customers = [], employees = [
     // earlier optimistic updates still pending a re-render.
     setJobs((prev: any[]) => prev.map(j => j.id === jid ? { ...j, scheduledDate: "" } : j));
     toast("Moved to unscheduled");
-    (supabase as any).from("jobs").update({ scheduledDate: "" }).eq("id", jid)
+    (supabase as any).from("jobs").update({ scheduledDate: "" }).eq("id", jid).select("id")
       .then((result: any) => {
-        if (result?.error) {
-          toast?.("Failed to save — " + result.error.message, "red");
+        // AUDIT FIX (2026-12-21) — a save the database quietly refused
+        // (0 rows) looked fine until the next refresh snapped the job back.
+        if (result?.error || !Array.isArray(result?.data) || result.data.length === 0) {
+          toast?.("Failed to save — " + (result?.error?.message || "the server didn't confirm it"), "red");
           setJobs((prev: any[]) => prev.map(j => j.id === jid ? { ...j, scheduledDate: oldDate } : j));
         }
       })

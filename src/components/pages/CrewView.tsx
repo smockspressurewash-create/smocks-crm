@@ -223,7 +223,7 @@ export function CrewView({ jobs = [], setJobs, customers = [], employees = [], t
         </div>
         <div className="space-y-1.5">
           {activeEmps.map((e: any) => {
-            const weekStart = (() => { const d = new Date(); d.setDate(d.getDate() - d.getDay()); return d.toISOString().slice(0, 10); })();
+            const weekStart = (() => { const d = new Date(); d.setDate(d.getDate() - d.getDay()); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
             const hrs = jobs
               .filter((j: any) => (j.crew || []).includes(e.id) && j.status === "completed" && j.scheduledDate >= weekStart)
               .reduce((s: number, j: any) => s + Number(j.loggedHours || 0), 0);
