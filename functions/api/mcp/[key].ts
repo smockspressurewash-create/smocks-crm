@@ -109,6 +109,7 @@ const buildCtx = async (env: Record<string, string>, ownerId: string, origin: st
     directSendsThisTurn: 0,
   };
   const timeZone = typeof data.timeZone === "string" && data.timeZone ? data.timeZone : "America/New_York";
+  (ctx as any).timeZone = timeZone;
   return { ctx, timeZone };
 };
 

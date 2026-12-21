@@ -192,9 +192,25 @@ const normalizePhoneDigits = (p: string) => {
   const d = (p || "").replace(/\D/g, "");
   return d.length === 11 && d.startsWith("1") ? d.slice(1) : d;
 };
-const today = () => new Date().toISOString().slice(0, 10);
+// AUDIT FIX (2026-12-21) — every date here was UTC: "remind me at 3pm" fired
+// about 10am Eastern, and after ~7pm "today"/"tomorrow" were a day off.
+// Dates and the prompt's clock now use the business's time zone.
+const DEFAULT_TZ = "America/New_York";
+const today = (timeZone = DEFAULT_TZ) => {
+  try { return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
+  catch { return new Intl.DateTimeFormat("en-CA", { timeZone: DEFAULT_TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
+};
+// "+HH:MM"/"-HH:MM" offset of a time zone at a given moment.
+const tzOffset = (timeZone: string, at = new Date()) => {
+  try {
+    const name = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "shortOffset" }).formatToParts(at).find(p => p.type === "timeZoneName")?.value || "GMT";
+    const m = name.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
+    return m ? `${m[1]}${m[2].padStart(2, "0")}:${m[3] || "00"}` : "+00:00";
+  } catch { return "-05:00"; }
+};
 
 type Ctx = {
+  timeZone?: string;
   authHeaders: Record<string, string>;
   ownerId: string | null;
   companyName: string;
@@ -1436,7 +1452,7 @@ const TOOLS = [
       type: "object",
       properties: {
         message: { type: "string", description: "what to remind the owner about" },
-        dueAtIso: { type: "string", description: "exact ISO 8601 datetime to send the FIRST (or only) reminder, e.g. 2026-08-23T14:00:00" },
+        dueAtIso: { type: "string", description: "exact ISO 8601 datetime in the owner's local time (the system prompt gives it), e.g. 2026-08-23T14:00:00 for 2pm their time" },
         recurring: { type: "string", enum: ["daily", "weekly"], description: "set for 'every day'/'every week' requests — repeats indefinitely at the same time until cancelled" },
       },
       required: ["message", "dueAtIso"],
@@ -2074,7 +2090,7 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         }
         if (!inv) return { error: "Invoice not found." };
         if (inv.paidAt) return { success: true, note: "That invoice was already marked paid." };
-        const paidAt = new Date().toISOString().slice(0, 10);
+        const paidAt = today(ctx.timeZone);
         const res = await fetch(`${SUPABASE_URL}/rest/v1/estimates?id=eq.${encodeURIComponent(inv.id)}`, {
           method: "PATCH", headers: { ...ctx.authHeaders, "Content-Type": "application/json", Prefer: "return=representation" },
           body: JSON.stringify({ paidAt, status: "approved" }),
@@ -3155,7 +3171,10 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
       }
       case "set_reminder": {
         if (!input.message || !input.dueAtIso) return { error: "message and dueAtIso required" };
-        const dueAt = new Date(input.dueAtIso);
+        // A time with no zone means the owner's local time, not UTC.
+        const rawDue = String(input.dueAtIso).trim();
+        const hasZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(rawDue);
+        const dueAt = new Date(hasZone || !/T\d/.test(rawDue) ? rawDue : rawDue + tzOffset(ctx.timeZone || DEFAULT_TZ, new Date(rawDue + "Z")));
         if (isNaN(dueAt.getTime())) return { error: "dueAtIso isn't a valid date/time." };
         if (!ctx.fromPhone) return { error: "Don't know which number to remind." };
         const recurring = input.recurring === "daily" || input.recurring === "weekly" ? input.recurring : null;
@@ -3634,9 +3653,13 @@ export const runAlfredSmsAgent = async (
     }
   } catch { /* non-fatal — proceed without cross-channel context */ }
 
-  const nowLocal = new Date().toISOString();
+  const tz = ctx.timeZone || DEFAULT_TZ;
+  const nowLocal = (() => {
+    try { return new Date().toLocaleString("en-US", { timeZone: tz, weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "numeric", minute: "2-digit" }) + ` (${tz}, UTC${tzOffset(tz)}; today's date is ${today(tz)})`; }
+    catch { return new Date().toISOString() + " (UTC)"; }
+  })();
   const personalityClause = PERSONALITY_PROMPTS[ctx.alfredPersonality || "drillsergeant"] || PERSONALITY_PROMPTS.drillsergeant;
-  const systemPrompt = `You are Alfred, the AI assistant for ${ctx.companyName}, a pressure-washing business — texting back and forth with the OWNER over SMS while they're away from the CRM. ${personalityClause} The current date/time is ${nowLocal} (UTC). Use tools aggressively to actually read and modify the CRM — never just describe what you'd do. Keep replies SHORT (this is a text message, 1-3 sentences per item, no markdown) — the personality above shapes TONE, not length; still fit within that limit. If a tool result has an "error" field, tell the owner exactly what went wrong — do not claim success, and do not guess or describe an action vaguely if you're not certain the tool actually returned "success": true. When you finish an action, confirm plainly what happened.
+  const systemPrompt = `You are Alfred, the AI assistant for ${ctx.companyName}, a pressure-washing business — texting back and forth with the OWNER over SMS while they're away from the CRM. ${personalityClause} The current date/time is ${nowLocal}. All times the owner says are in that time zone. Use tools aggressively to actually read and modify the CRM — never just describe what you'd do. Keep replies SHORT (this is a text message, 1-3 sentences per item, no markdown) — the personality above shapes TONE, not length; still fit within that limit. If a tool result has an "error" field, tell the owner exactly what went wrong — do not claim success, and do not guess or describe an action vaguely if you're not certain the tool actually returned "success": true. When you finish an action, confirm plainly what happened.
 
 CASUAL CONVERSATION: the owner can talk to you like a person, not just issue commands — "how's it going", a joke, venting about their day, a random question with nothing to do with the business. Actually engage with it in your own personality's voice; never refuse or deflect with something like "I'm not programmed for that" — you're not limited to business tasks, tools are just what you reach for when a request actually needs one. Nothing above about being terse/professional/etc. means refusing to talk — it only shapes HOW you say things, never WHETHER you're willing to.${preferencesBlock}${crossChannelBlock}
 
@@ -3693,7 +3716,7 @@ CRITICAL — NEVER INVENT A CUSTOMER: only call create_customer with a name the 
   // only the Cockpit.
   const cockpitWho = await cockpitSenderFor(ctx.env, ctx.ownerId, ctx.fromPhone).catch(() => null);
   const promptForSender = ctx.cockpitOnly && cockpitWho
-    ? `You are Alfred, texting over SMS with ${cockpitWho.label} about the CrewBoss app (${ctx.companyName}). The current date/time is ${nowLocal} (UTC). Keep replies short, plain text, no markdown. From this number you can only use the Alfred Cockpit tools below — you can't look up or change business data (customers, jobs, invoices); if they ask for that, say it has to come from Will's own Alfred number or the app.` + cockpitPrompt(cockpitWho)
+    ? `You are Alfred, texting over SMS with ${cockpitWho.label} about the CrewBoss app (${ctx.companyName}). The current date/time is ${nowLocal}. Keep replies short, plain text, no markdown. From this number you can only use the Alfred Cockpit tools below — you can't look up or change business data (customers, jobs, invoices); if they ask for that, say it has to come from Will's own Alfred number or the app.` + cockpitPrompt(cockpitWho)
     : systemPrompt + (cockpitWho ? cockpitPrompt(cockpitWho) : "");
   const toolsForSender = ctx.cockpitOnly ? COCKPIT_TOOLS : cockpitWho ? [...TOOLS, ...COCKPIT_TOOLS] : TOOLS;
 

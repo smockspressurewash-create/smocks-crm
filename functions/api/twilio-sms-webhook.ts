@@ -760,7 +760,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
     const fullAlfred = alfredSmsEnabled && authorizedPhones.includes(fromDigits) && !assignedEmployeeId && !preResolvedEmployee;
     const cockpitOnly = !fullAlfred && !assignedEmployeeId && !preResolvedEmployee && !!(await cockpitSenderFor(context.env as Record<string, string>, ownerId, from).catch(() => null));
     if (fullAlfred || cockpitOnly) {
-      const ctx = { authHeaders, ownerId, companyName, twilioSid, twilioToken, twilioFrom, origin: new URL(context.request.url).origin, fromPhone: from, cockpitOnly, googleProviderToken, googleRefreshToken, googleTokenExpiresAt, testModeEnabled, ownerAuthorizedPhones: authorizedPhones, alfredPersonality, owmKey, weatherLocation, companyAddress, myEmail, alfredCapabilities, vacationMode, alfredAutonomyLevel, env: context.env as Record<string, string> };
+      const ctx = { timeZone, authHeaders, ownerId, companyName, twilioSid, twilioToken, twilioFrom, origin: new URL(context.request.url).origin, fromPhone: from, cockpitOnly, googleProviderToken, googleRefreshToken, googleTokenExpiresAt, testModeEnabled, ownerAuthorizedPhones: authorizedPhones, alfredPersonality, owmKey, weatherLocation, companyAddress, myEmail, alfredCapabilities, vacationMode, alfredAutonomyLevel, env: context.env as Record<string, string> };
       // BUG FIX — this branch never logged the OWNER's own inbound text to
       // inbox_threads at all (only to alfred_sms_threads, which the Inbox
       // UI never reads) — sendAlfredSms below only logs Alfred's OUTGOING
