@@ -874,8 +874,13 @@ export function InboxPage({ listKey = 0, threads = [], setThreads, customers = [
       setThreads(prev => prev.map(x => x === t || x.id === t.id ? { ...x, unread: false } : x));
       if (t.channel === "sms") {
         const ids = t.aliasIds?.length ? t.aliasIds : [t.id];
-        (supabase as any).from("inbox_threads").update({ unread: false }).in("id", ids)
-          .then((r: any) => { if (r?.error) console.warn("[Inbox] mark read failed:", r.error.message); });
+        // AUDIT FIX (2026-12-21) — a save that changed no row went unnoticed
+        // and the conversation came back unread after a reload.
+        (supabase as any).from("inbox_threads").update({ unread: false }).in("id", ids).select("id")
+          .then((r: any) => {
+            if (r?.error) console.warn("[Inbox] mark read failed:", r.error.message);
+            else if (!Array.isArray(r?.data) || r.data.length === 0) console.warn("[Inbox] mark read changed no rows for", ids.join(","));
+          });
       }
     }
   };
@@ -1167,8 +1172,10 @@ export function InboxPage({ listKey = 0, threads = [], setThreads, customers = [
       const { data: serverRow } = await (supabase as any).from("inbox_threads").select("messages").eq("id", t.id).maybeSingle();
       const serverMessages: any[] = Array.isArray(serverRow?.messages) ? serverRow.messages : [];
       const filtered = serverMessages.filter((m: any) => m.id !== messageId);
-      const r: any = await (supabase as any).from("inbox_threads").update({ messages: filtered, updated_at: new Date().toISOString() }).eq("id", t.id);
+      const r: any = await (supabase as any).from("inbox_threads").update({ messages: filtered, updated_at: new Date().toISOString() }).eq("id", t.id).select("id");
       if (r?.error) { toast("Deleted locally, but failed to sync — " + r.error.message, "error"); return; }
+      // AUDIT FIX (2026-12-21) — 0 rows changed meant the message came back.
+      if (!Array.isArray(r?.data) || r.data.length === 0) { toast("Deleted here, but the server didn't save it — it may come back after a reload.", "error"); return; }
       toast("Message deleted");
     } catch (e: any) {
       toast("Deleted locally, but failed to sync — " + (e?.message || "unknown error"), "error");
@@ -1311,8 +1318,11 @@ export function InboxPage({ listKey = 0, threads = [], setThreads, customers = [
   }, [customers]);
   const findCustomer = (t: any) => {
     if (!t) return null;
-    if (t.customerId) return customerIndex.byId.get(t.customerId);
-    if (t.contactEmail) return customerIndex.byEmail.get(String(t.contactEmail).trim().toLowerCase());
+    // AUDIT FIX (2026-12-21) — after a customer merge the conversation's
+    // customer id points at the merged-away record; fall back to email/phone.
+    if (t.customerId && customerIndex.byId.get(t.customerId)) return customerIndex.byId.get(t.customerId);
+    if (t.contactEmail && customerIndex.byEmail.get(String(t.contactEmail).trim().toLowerCase())) return customerIndex.byEmail.get(String(t.contactEmail).trim().toLowerCase());
+    if (t.contactEmail && !t.contactPhone) return customerIndex.byEmail.get(String(t.contactEmail).trim().toLowerCase());
     if (t.contactPhone) return customerIndex.byPhone.get(normalizePhoneDigits(t.contactPhone));
     return null;
   };

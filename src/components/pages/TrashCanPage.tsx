@@ -220,6 +220,7 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
     // regardless of whether any of these writes actually persisted —
     // customers could get texted a scheduled day that was never saved.
     let failedCount = 0;
+    const failedStaged: Record<string, string> = {};
     for (const [jobId, date] of touched) {
       const j = trashJobs.find(x => x.id === jobId);
       // A stop put on another day loses its old day's time, so it's fitted
@@ -232,11 +233,15 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       if (r?.error || !Array.isArray(r?.data) || r.data.length === 0) {
         console.error("[TrashCan] day-assignment save failed:", r?.error?.message || "matched 0 rows");
         failedCount++;
+        // AUDIT FIX (2026-12-21) — the stop stayed on screen as moved and
+        // was dropped from the retry list. Put it back and keep it staged.
+        if (j) { const undo: any = {}; Object.keys(patch).forEach(k => { undo[k] = (j as any)[k]; }); setJobs?.((prev: any[]) => prev.map(x => x.id === jobId ? { ...x, ...undo } : x)); }
+        failedStaged[jobId] = date;
         continue;
       }
       if (j) patchedJobs.push({ ...j, ...patch } as Job);
     }
-    setStaged({});
+    setStaged(failedStaged);
     setConfirming(false);
     if (failedCount > 0) {
       toast?.(`${patchedJobs.length} assigned ✓ — ${failedCount} failed to save, try again for those.`, patchedJobs.length > 0 ? "yellow" : "red");
@@ -798,6 +803,9 @@ export function TrashCanPage({ jobs = [], customers = [], setCustomers, employee
       .finally(() => ids.forEach(noteJobWriteEnd));
     if (r?.error) { toast?.(`Couldn't save — ${r.error.message}`, "red"); return false; }
     if (!Array.isArray(r?.data) || r.data.length === 0) { toast?.("Couldn't save — the server didn't confirm the change.", "red"); return false; }
+    // AUDIT FIX (2026-12-21) — "saved" showed when even one of the stops
+    // saved. Say how many didn't, so the screen isn't trusted for those.
+    if (r.data.length < ids.length) { toast?.(`Only ${r.data.length} of ${ids.length} stops saved — reload and try the rest again.`, "red"); return false; }
     return true;
   };
 

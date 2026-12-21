@@ -265,6 +265,11 @@ export function CustomersPage({ customers = [], setCustomers, estimates = [], jo
         const r = await (supabase as any).from(t).update({ customerId: aId }).eq("customerId", bId).select("id");
         if (r.error) throw new Error(`couldn't move ${t}: ${r.error.message}`);
       }
+      // AUDIT FIX (2026-12-21) — text conversations kept pointing at the
+      // duplicate, so they lost their customer after the merge. Best effort:
+      // the Inbox also matches by phone/email.
+      const th = await (supabase as any).from("inbox_threads").update({ customer_id: aId }).eq("customer_id", bId).select("id");
+      if (th.error) console.warn("[Merge] couldn't move text conversations:", th.error.message);
       // AUDIT FIX (2026-12-21) — route results were ignored, so a failed
       // update still deleted the duplicate and the stop fell off its route.
       const routes = await (supabase as any).from("trash_can_routes").select("id,customer_ids").contains("customer_ids", [bId]);

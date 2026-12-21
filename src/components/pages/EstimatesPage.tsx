@@ -305,11 +305,13 @@ export function EstimatesPage({ estimates = [], setEstimates, customers = [], se
   // Guarded by estimateId so re-approving (or both the owner's "Approve"
   // button and the client portal's own approve path) never double-creates.
   const createJobFromApprovedEstimate = (estId: string) => {
+    // AUDIT FIX (2026-12-21) — `created` used to be filled in inside the
+    // setJobs updater, which React often runs later, so the save below was
+    // skipped and the job lived only on screen. Built here first now.
     let created: any = null;
-    setJobs((prev: any[]) => {
-      if (prev.some((j: any) => j.estimateId === estId)) return prev;
+    (() => {
       const est = estimates.find((x: any) => x.id === estId);
-      if (!est) return prev;
+      if (!est) return;
       const cust = customers.find((c: any) => c.id === est.customerId);
       const combinedChecklist = buildChecklistFromServices(est.lineItems, services);
       created = {
@@ -335,8 +337,10 @@ export function EstimatesPage({ estimates = [], setEstimates, customers = [], se
           recurringWeekdays: (est as any).recurringWeekdays,
         } : {}),
       };
-      return [...prev, created];
-    });
+    })();
+    // This page has no job list of its own: the list below skips it if one
+    // is already there, and the server check before saving does the rest.
+    if (created) setJobs((prev: any[]) => prev.some((j: any) => j.estimateId === estId) ? prev : [...prev, created]);
     // FIX G — same missing-Supabase-insert bug as onSchedule below: this used
     // to be local-state-only, so a job created here (recurring quotes
     // included) never reached the jobs table until the owner later gave it a
@@ -347,6 +351,9 @@ export function EstimatesPage({ estimates = [], setEstimates, customers = [], se
     if (created) {
       console.log("[Recurring] saving job from approved estimate", created.id, "isRecurring:", created.isRecurring);
       (async () => {
+        // Another screen (or the customer's own approval) may have made it.
+        const { data: already } = await (supabase as any).from("jobs").select("id").eq("estimateId", estId).limit(1);
+        if (Array.isArray(already) && already.length) { setJobs((prev: any[]) => prev.filter((j: any) => j.id !== created.id)); return; }
         const { error } = await withTimeout<any>(tolerantJobWrite(created, x => (supabase as any).from("jobs").insert(x)), 15000, "Save job from approved estimate");
         if (error) {
           console.error("[Recurring] job-from-approved-estimate insert failed:", error.message, "— retrying without recurring-schedule columns");

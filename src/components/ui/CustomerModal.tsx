@@ -49,6 +49,7 @@ export function CustomerModal({ open, onClose, data, onSave, mapsKey = "", custo
   const [addAddr, setAddAddr] = useState(false);
   const [addrForm, setAddrForm] = useState<CustomerAddress>({ id: "", label: "", street: "", city: "", state: "", zip: "", propertyType: "residential", sqFootage: undefined, notes: "" });
   const [f, setF] = useState(blank);
+  const [nameMissing, setNameMissing] = useState(false);
   const [customLeadSrc, setCustomLeadSrc] = useState("");
 
   const leadSources = ["Google", "Facebook", "Referral", "Nextdoor", "Website", "Instagram", "Yard Sign", "Angi", "Thumbtack", "Direct", "Other"];
@@ -74,7 +75,7 @@ export function CustomerModal({ open, onClose, data, onSave, mapsKey = "", custo
       <div className="space-y-3">
         <div className="grid grid-cols-2 gap-3">
           <div><label className="text-xs text-white/60 mb-1 block">First *</label><GInput value={f.firstName} onChange={e => setF({ ...f, firstName: e.target.value })} /></div>
-          <div><label className="text-xs text-white/60 mb-1 block">Last *</label><GInput value={f.lastName} onChange={e => setF({ ...f, lastName: e.target.value })} /></div>
+          <div><label className="text-xs text-white/60 mb-1 block">Last</label><GInput value={f.lastName} onChange={e => setF({ ...f, lastName: e.target.value })} /></div>
         </div>
         <div><label className="text-xs text-white/60 mb-1 block">Email</label><GInput type="email" value={f.email} onChange={e => setF({ ...f, email: e.target.value })} /></div>
         <div className="grid grid-cols-2 gap-3">
@@ -219,10 +220,14 @@ export function CustomerModal({ open, onClose, data, onSave, mapsKey = "", custo
           <Plus size={12} /> Add custom field
         </button>
 
+        {nameMissing && <div className="text-xs text-red-400 text-right">Add a first name (or business name) to save.</div>}
         <div className="flex gap-2 justify-end pt-3">
           <GBtn variant="ghost" onClick={onClose}>Cancel</GBtn>
           <GBtn onClick={() => {
-            if (!f.firstName || !f.lastName) return;
+            // AUDIT FIX (2026-12-21) — no last name (a business, an HOA) did
+            // nothing and said nothing. Only a first name is needed now.
+            if (!String(f.firstName || "").trim()) { setNameMissing(true); return; }
+            setNameMissing(false);
             const leadSrc = f.leadSource === "Other" ? (customLeadSrc.trim() || "Other") : f.leadSource;
             onSave(data ? { ...data, ...f, leadSource: leadSrc } : { ...f, leadSource: leadSrc });
           }}>{data ? "Save" : "Create"}</GBtn>
