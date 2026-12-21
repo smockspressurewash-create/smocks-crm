@@ -796,7 +796,11 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
       resolvedOwnerIdOuter = resolvedOwnerId;
       if (resolvedOwnerId) {
         const acct = await getOwnerStripeAccount(resolvedOwnerId, serviceRoleKey);
-        if (acct?.stripeAccountId) { stripeAccount = acct.stripeAccountId; }
+        // AUDIT FIX (2026-12-21) — Connect needs the platform key. With no
+        // STRIPE_SECRET_KEY set, an owner who once connected through Connect
+        // got "Stripe isn't configured" on every payment even though their
+        // own keys were saved. Use Connect only when the platform key exists.
+        if (acct?.stripeAccountId && platformSecretKey) { stripeAccount = acct.stripeAccountId; }
         else if (acct?.secretKey) { secretKey = acct.secretKey; }
       }
     }
@@ -1157,6 +1161,12 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
           if (!verifiedOwnerIdForCharge) {
             return new Response(JSON.stringify({ error: "Not authenticated — sign in and try again." }), { status: 401, headers: { "Content-Type": "application/json" } });
           }
+        }
+        // AUDIT FIX (2026-12-21) — the Stripe account came from the invoice's
+        // business but the customer check used the caller's, so a signed-in
+        // owner of another business holding the ids could charge that card.
+        if (body.invoiceId && resolvedOwnerIdOuter && resolvedOwnerIdOuter !== verifiedOwnerIdForCharge) {
+          return new Response(JSON.stringify({ error: "That invoice doesn't belong to your business." }), { status: 403, headers: { "Content-Type": "application/json" } });
         }
         const due = body.invoiceId ? await computeAmountDue({ invoiceId: body.invoiceId, serviceRoleKey, payType: body.payType }) : null;
         const amountCents = due ? due.baseCents : Math.round(Number(body.amountCents) || 0);

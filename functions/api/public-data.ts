@@ -482,6 +482,25 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
     if (action === "submit_trashcan_signup") {
       const { ownerId, customer, job } = body;
       if (!ownerId || !customer || !job) return json({ error: "Missing ownerId/customer/job" }, 400);
+      // AUDIT FIX (2026-12-21) — this public form wrote the browser's
+      // objects straight in, so anyone could set card, payment or price
+      // fields, or point it at a made-up business. Check the business
+      // exists and drop money/payment fields; a price comes from the
+      // business's own settings on its signup page, never from here.
+      if (typeof ownerId !== "string" || !/^[0-9a-f-]{36}$/i.test(ownerId) || typeof customer !== "object" || typeof job !== "object") return json({ error: "Invalid signup" }, 400);
+      const ownerRow = await sb(serviceRoleKey, `app_settings?owner_id=eq.${encodeURIComponent(ownerId)}&select=owner_id&limit=1`);
+      if (!Array.isArray(ownerRow.data) || !ownerRow.data.length) return json({ error: "Unknown business" }, 404);
+      const CUSTOMER_BLOCKED = ["owner_id", "stripeCustomerId", "savedPaymentMethodId", "savedPaymentMethodLabel", "squareCustomerId", "balance", "credit", "rewardPoints", "referralCredit", "lifetimeValue", "totalSpent", "alfredAutoRespond"];
+      const JOB_BLOCKED = ["owner_id", "paidAt", "paymentStatus", "amountCollected", "paymentType", "stripePaymentIntentId", "invoiceSentAt", "status", "completedAt", "assignedTo", "loggedHours", "clockInAt", "clockOutAt"];
+      for (const k of CUSTOMER_BLOCKED) delete (customer as any)[k];
+      for (const k of JOB_BLOCKED) delete (job as any)[k];
+      (job as any).status = "scheduled";
+      (job as any).crew = [];
+      // Both callers make their own ids (and link the job to the customer);
+      // anything else is refused rather than written.
+      const idOk = (v: any) => v === undefined || (typeof v === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(v));
+      if (!idOk((customer as any).id) || !idOk((job as any).id)) return json({ error: "Invalid signup" }, 400);
+      if ((customer as any).id && (job as any).customerId && (job as any).customerId !== (customer as any).id) return json({ error: "Invalid signup" }, 400);
       const custPayload = { ...customer, owner_id: ownerId };
       let custInsert = await sb(serviceRoleKey, `customers`, { method: "POST", headers: { Prefer: "return=representation" }, body: JSON.stringify(custPayload) });
       if (!custInsert.ok) {

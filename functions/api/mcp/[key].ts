@@ -204,7 +204,10 @@ export const onRequest = async (context: { request: Request; env: Env; params: {
   };
 
   if (Array.isArray(body)) {
-    const replies = (await Promise.all(body.map(handle))).filter(r => r !== null);
+    // One at a time (not in parallel), so the one-off text limit above counts
+    // each call in a batch before the next one runs.
+    const replies: any[] = [];
+    for (const m of body) { const r = await handle(m); if (r !== null) replies.push(r); }
     return replies.length ? json(replies) : new Response(null, { status: 202 });
   }
   const reply = await handle(body);
