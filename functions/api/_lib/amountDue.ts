@@ -13,6 +13,7 @@
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 
 import { promoUsable, promoDiscount } from "../../../src/lib/promoRules";
+import { businessToday } from "./businessDate";
 export type PayType = "full" | "deposit" | "remaining";
 
 export type AmountDue = {
@@ -107,7 +108,7 @@ export async function computeAmountDue(opts: {
 
 // Fields to write once a payment for `payType` has really gone through.
 export function paidPatch(est: any, payType: string, paidAmount: number): Record<string, any> {
-  const patch: Record<string, any> = { paidAt: new Date().toISOString().slice(0, 10) };
+  const patch: Record<string, any> = { paidAt: businessToday() };
   if (payType === "deposit") patch.paidDeposit = paidAmount;
   else if (payType === "remaining") patch.paidFull = (Number(est?.paidDeposit) || 0) + paidAmount;
   else patch.paidFull = paidAmount;

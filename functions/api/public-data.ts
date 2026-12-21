@@ -19,6 +19,7 @@ import { logSmsToInbox } from "./_lib/inboxLog";
 import { twilioAccountSid } from "./_lib/twilioAccount";
 import { getOwnerSecrets, resolveCallerOwnerId } from "./_lib/ownerSecrets";
 import { promoUsable } from "../../src/lib/promoRules";
+import { businessToday } from "./_lib/businessDate";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 
@@ -255,7 +256,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
           status: "scheduled", scheduledDate: "", duration: 2, priority: "normal", crew: [],
           checklist: list(job.checklist), preChecklist: list(job.preChecklist), photos: [], chemicalsUsed: [], equipment: [],
           tags: ["Needs Scheduling"], commLog: [], notes: "From approved estimate #" + String(id).slice(-4).toUpperCase(),
-          createdAt: new Date().toISOString().slice(0, 10), estimateId: id,
+          createdAt: businessToday(), estimateId: id,
           // The accepted estimate's lines ride along so the crew sees what
           // was sold (jobs.lineItems, migration 0105).
           lineItems: list(est.lineItems).filter((li: any) => li && String(li.description || "").trim()).map((li: any) => ({
@@ -456,7 +457,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
         id: crypto.randomUUID(), owner_id: ownerId,
         firstName, lastName: str(customer.lastName, 80), email, phone, address: str(customer.address, 300),
         leadSource: str(customer.leadSource, 60) || "Website", notes: str(customer.notes, 2000),
-        tags: [], createdAt: new Date().toISOString().slice(0, 10), totalSpent: 0, pipelineStage: "lead",
+        tags: [], createdAt: businessToday(), totalSpent: 0, pipelineStage: "lead",
       };
       const extras = {
         utmSource: str(customer.utmSource, 100) || null, utmMedium: str(customer.utmMedium, 100) || null, utmCampaign: str(customer.utmCampaign, 100) || null,
@@ -926,7 +927,7 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
           // address/notes included like submit_lead_form — the insert used to
           // omit them and was rejected, so "Connect" always failed.
           phone: String(phone || "").slice(0, 40), address: "", notes: "Asked to connect from the customer portal.",
-          tags: [], createdAt: new Date().toISOString().slice(0, 10), totalSpent: 0,
+          tags: [], createdAt: businessToday(), totalSpent: 0,
           pipelineStage: "lead", leadSource: "Client Portal Self-Signup",
       });
       if (insert.dropped.length) console.warn("[request_customer_link] saved without missing columns:", insert.dropped.join(", "));

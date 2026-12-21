@@ -1,5 +1,6 @@
 import { notifyOwnerInvoiceEvent } from "./_lib/ownerNotify";
 import { redeemPromoForInvoice } from "./_lib/promoRedeem";
+import { businessToday } from "./_lib/businessDate";
 // FIX 1 (mobile round 8) — server-side, signature-verified source of truth
 // for "was this invoice actually paid." Previously the ONLY place an invoice
 // got marked paid was client-side code trusting its own read of the Stripe
@@ -161,7 +162,7 @@ const logPaymentEvent = async (
 };
 
 const markInvoicePaid = async (invoiceId: string, paymentIntentId: string, serviceRoleKey: string, amount?: number, payType?: string, tipCents?: number, onNew?: (invoiceId: string, entry: any) => Promise<void>, ownerId?: string, discountCents?: number): Promise<boolean> => {
-  const paidAt = new Date().toISOString().slice(0, 10);
+  const paidAt = businessToday();
   // Deposit vs balance: create_payment_intent stamps metadata.payType. A
   // balance payment must also set paidFull, or the invoice keeps showing
   // the remainder as still due.
@@ -254,7 +255,7 @@ const recordRecurringPayment = async (
       return true;
     }
   }
-  const today = new Date().toISOString().slice(0, 10);
+  const today = businessToday();
   // BUG FIX (integration audit 2026-11-13) — the insert result was never
   // checked, so a failed save still answered Stripe "OK" and the payment was
   // lost for good. A failure now returns false, the webhook answers 500 and
@@ -442,8 +443,8 @@ export const onRequestPost = async (context: { request: Request; env: Record<str
           invoiceId,
           { type: "refunded", amount: thisRefund, stripePaymentIntentId: paymentIntentId, stripeRefundId: latestRefund?.id, stripeEventId: event.id, note: fullyRefunded ? "Refunded via Stripe" : "Partial refund via Stripe" },
           fullyRefunded
-            ? { refundedAt: new Date().toISOString().slice(0, 10), refundedAmount: refundedTotal, stripePaymentStatus: "refunded", paidAt: null }
-            : { refundedAt: new Date().toISOString().slice(0, 10), refundedAmount: refundedTotal, stripePaymentStatus: "partially_refunded" },
+            ? { refundedAt: businessToday(), refundedAmount: refundedTotal, stripePaymentStatus: "refunded", paidAt: null }
+            : { refundedAt: businessToday(), refundedAmount: refundedTotal, stripePaymentStatus: "partially_refunded" },
           serviceRoleKey,
           notify,
           scopeOwnerId

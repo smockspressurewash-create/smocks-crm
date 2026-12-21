@@ -9,6 +9,7 @@ import { recListAllOwners } from "./ownerRecords";
 import { stripMarkdownForSms } from "./textFormat";
 import { toE164 } from "./bulkTextSend";
 import { type SubrequestBudget, unlimitedBudget } from "./subrequestBudget";
+import { businessToday } from "./businessDate";
 
 const SUPABASE_URL = "https://boaqaihymgmrhnjtiqrs.supabase.co";
 
@@ -51,7 +52,7 @@ export const DEFAULT_BIRTHDAY_MESSAGE = "Happy birthday {{first_name}}! 🎉 Fro
 
 // US business owners: "today" in US Eastern-ish time, so a birthday text
 // doesn't go out the evening before.
-const usToday = () => new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10);
+const usToday = () => businessToday();
 
 // Requests per birthday text (coupon, Twilio, progress save, Inbox copy).
 const BDAY_PER_TEXT = 4;

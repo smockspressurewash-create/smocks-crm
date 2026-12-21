@@ -492,8 +492,19 @@ const findCustomerByName = async (ctx: Ctx, name: string) => {
     rows = await sbGet(ctx, `customers?${sel}&or=(firstName.ilike.${first},lastName.ilike.${last},lastName.ilike.${first})&limit=1000`);
   }
   if (!rows.some((c: any) => `${c.firstName || ""} ${c.lastName || ""}`.toLowerCase().includes(q))) rows = await sbGetAll(ctx, `customers?${sel}`);
-  return rows.find((c: any) => `${c.firstName || ""} ${c.lastName || ""}`.toLowerCase().trim() === q)
-    || rows.find((c: any) => `${c.firstName || ""} ${c.lastName || ""}`.toLowerCase().includes(q));
+  const full = (c: any) => `${c.firstName || ""} ${c.lastName || ""}`.toLowerCase().replace(/\s+/g, " ").trim();
+  const exact = rows.find((c: any) => full(c) === q);
+  if (exact) return exact;
+  // AUDIT FIX (2026-12-21) — the first partial match won, so "Will" could
+  // pick "Williams". One partial match is fine; with several, prefer the
+  // one whose name has every word the owner said, else ask which one.
+  const partial = rows.filter((c: any) => full(c).includes(q));
+  if (partial.length <= 1) return partial[0];
+  const words = q.split(/\s+/).filter(Boolean);
+  const whole = partial.filter((c: any) => { const nw = full(c).split(" "); return words.every(w => nw.includes(w)); });
+  if (whole.length === 1) return whole[0];
+  const names = (whole.length ? whole : partial).slice(0, 5).map((c: any) => `${c.firstName || ""} ${c.lastName || ""}`.trim());
+  throw new Error(`More than one customer matches "${name}": ${names.join(", ")}${partial.length > 5 ? ", ..." : ""}. Ask the owner which one (use the full name).`);
 };
 
 const findEmployeeByName = async (ctx: Ctx, name: string) => {
@@ -504,8 +515,17 @@ const findEmployeeByName = async (ctx: Ctx, name: string) => {
 };
 
 const findJob = async (ctx: Ctx, { jobId, customerName, dateHint }: { jobId?: string; customerName?: string; dateHint?: string }) => {
-  const rows = await sbGet(ctx, `jobs?select=id,customerId,customerName,status,scheduledDate,scheduledTime,crew,assignedTo,address,checklist${ownerScope(ctx)}&limit=500`);
-  if (jobId) return rows.find((j: any) => j.id === jobId) || null;
+  const cols = `select=id,customerId,customerName,status,scheduledDate,scheduledTime,crew,assignedTo,address,checklist${ownerScope(ctx)}`;
+  if (jobId) return (await sbGet(ctx, `jobs?${cols}&id=eq.${encodeURIComponent(jobId)}`))[0] || null;
+  // AUDIT FIX (2026-12-21) — read 500 jobs in no order, so with more than
+  // that, today's job could be missed. Filter and sort on the server.
+  let rows = await sbGet(ctx, `jobs?${cols}&status=not.in.(cancelled,completed)${dateHint ? `&scheduledDate=eq.${encodeURIComponent(dateHint)}` : ""}${customerName ? `&customerName=ilike.${encodeURIComponent(`*${customerName.trim()}*`)}` : ""}&order=scheduledDate.asc.nullslast&limit=500`);
+  // Older jobs may not have customerName saved; fall back to the customer.
+  if (!rows.length && customerName) {
+    const cust = await findCustomerByName(ctx, customerName);
+    if (cust) rows = await sbGet(ctx, `jobs?${cols}&status=not.in.(cancelled,completed)&customerId=eq.${encodeURIComponent(cust.id)}${dateHint ? `&scheduledDate=eq.${encodeURIComponent(dateHint)}` : ""}&order=scheduledDate.asc.nullslast&limit=500`);
+    return rows.find((j: any) => j.scheduledDate) || rows[0] || null;
+  }
   let candidates = rows;
   if (customerName) {
     const q = customerName.toLowerCase().trim();
@@ -1357,7 +1377,8 @@ const TOOLS = [
     description: "Text a customer the link to view/sign (or pay, if invoiced) an existing estimate. Use create_estimate first if it doesn't exist yet, or list_overdue_invoices/get_customer_details to find an existing one's id.",
     input_schema: {
       type: "object",
-      properties: { estimateId: { type: "string" }, customerName: { type: "string", description: "Alternative to estimateId — sends that customer's most recent estimate" } },
+      properties: {
+        invoice: { type: "boolean", description: "true to send their unpaid invoice, false for their unpaid quote; leave out if either" }, estimateId: { type: "string" }, customerName: { type: "string", description: "Alternative to estimateId — sends that customer's most recent estimate" } },
     },
   },
   {
@@ -1863,10 +1884,12 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
         };
       }
       case "list_jobs": {
-        let rows = await sbGet(ctx, `jobs?select=id,customerName,status,scheduledDate,scheduledTime,address,crew${ownerScope(ctx)}&limit=200`);
-        if (input.status && input.status !== "all") rows = rows.filter((j: any) => j.status === input.status);
-        if (input.date) rows = rows.filter((j: any) => j.scheduledDate === input.date);
-        rows.sort((a: any, b: any) => (a.scheduledDate || "").localeCompare(b.scheduledDate || ""));
+        // AUDIT FIX (2026-12-21) — 200 jobs in no order, filtered afterwards,
+        // missed jobs once there were more. Filter and sort on the server;
+        // with no date, start from today.
+        const st = input.status && input.status !== "all" ? `&status=eq.${encodeURIComponent(input.status)}` : "";
+        const dt = input.date ? `&scheduledDate=eq.${encodeURIComponent(input.date)}` : (input.status && input.status !== "all" && input.status !== "scheduled" ? "" : `&scheduledDate=gte.${today(ctx.timeZone)}`);
+        let rows = await sbGet(ctx, `jobs?select=id,customerName,status,scheduledDate,scheduledTime,address,crew${ownerScope(ctx)}${st}${dt}&order=scheduledDate.asc,scheduledTime.asc&limit=200`);
         return { success: true, jobs: rows.slice(0, 25).map((j: any) => ({ id: j.id, customer: j.customerName, status: j.status, date: j.scheduledDate, time: j.scheduledTime, address: j.address })) };
       }
       case "get_employee_status": {
@@ -2956,13 +2979,16 @@ const executeToolCore = async (ctx: Ctx, name: string, input: Record<string, any
       case "send_estimate": {
         let est: any = null;
         if (input.estimateId) {
-          est = (await sbGet(ctx, `estimates?id=eq.${encodeURIComponent(input.estimateId)}&select=id,customerId,total,invoiced,paidAt,depositRequired,depositType`))[0];
+          est = (await sbGet(ctx, `estimates?id=eq.${encodeURIComponent(input.estimateId)}&select=id,customerId,total,invoiced,paidAt,depositRequired,depositType${ownerScope(ctx)}`))[0];
         } else if (input.customerName) {
           const cust = await findCustomerByName(ctx, input.customerName);
           if (!cust) return { error: `No customer found matching "${input.customerName}".` };
           const rows = await sbGet(ctx, `estimates?customerId=eq.${encodeURIComponent(cust.id)}&select=id,customerId,total,invoiced,paidAt,createdAt,depositRequired,depositType${ownerScope(ctx)}`);
-          est = rows.sort((a: any, b: any) => (b.createdAt || "").localeCompare(a.createdAt || ""))[0];
-          if (!est) return { error: `${input.customerName} has no estimate on file.` };
+          // AUDIT FIX (2026-12-21) — sent the newest record of any kind, paid
+          // invoices included. Only unpaid ones now, of the kind asked for.
+          const kind = input.invoice === true ? rows.filter((r: any) => r.invoiced) : input.invoice === false ? rows.filter((r: any) => !r.invoiced) : rows;
+          est = kind.filter((r: any) => !r.paidAt).sort((a: any, b: any) => (b.createdAt || "").localeCompare(a.createdAt || ""))[0];
+          if (!est) return { error: `${input.customerName} has no unpaid ${input.invoice === true ? "invoice" : input.invoice === false ? "quote" : "quote or invoice"} on file.` };
         } else {
           return { error: "Need either estimateId or customerName." };
         }

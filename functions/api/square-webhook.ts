@@ -1,3 +1,4 @@
+import { businessToday } from "./_lib/businessDate";
 // AUDIT FIX — Square recurring subscriptions had NO webhook or status-sync
 // of any kind (square-action.ts's create_square_recurring_plan comment
 // openly flagged this as out of scope until now). After a subscription
@@ -100,7 +101,7 @@ const recordRecurringPayment = async (crmCustomerId: string, ownerId: string, am
     }
   }
   const amount = amountCents / 100;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = businessToday();
   // BUG FIX (audit 2026-11-17) — the insert result was never checked, so a
   // failed save still answered Square "OK" and the recurring payment never
   // showed up in the CRM. A failure now returns false, the webhook answers
