@@ -21,7 +21,7 @@ import {
   Tooltip, ResponsiveContainer, Area, AreaChart, LineChart, Line,
   ComposedChart, Legend
 } from "recharts";
-import { fmt, uid, today, localDateStr, shiftDayStr, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, getEffectiveRate, weekdayLabels, countDaysOffInRange, getPayPeriodBounds } from "../../lib/utils";
+import { fmt, uid, today, localDateStr, shiftDayStr, daysFromNow, daysSince, filterByTimeframe, TIMEFRAMES, pipelineStages, priorityLevels, cancelReasons, recurringFreqs, equipmentList, jobTagOptions, expenseCats, personalities, normalizeAutomation, IRS_RATE, getEffectiveRate, weekdayLabels, countDaysOffInRange, getPayPeriodBounds, localDateKey } from "../../lib/utils";
 import type { Customer, Estimate, Job, Employee, Vehicle, MaintenanceRecord, Expense, Chemical, Service, Campaign, Automation, Review, SocialPost, AccountabilityEntry, Goal, Win, Reminder, RewardTier, Referral, MileageLog, PersonalTransaction, AppSettings, InboxThread, InboxMessage, AlfredConversation, AlfredMemory, AlfredMessage, Timeline, TimelineEntry, ModelStatus, LineItem, ChecklistItem, Photo, ChemicalUsed, CommLogEntry, AutomationStep, CustomField } from "../../types";
 import { twilioSend, sendEmail, emailShell, emailButton } from "../../lib/messaging";
 import { supabase } from "../../lib/supabase";
@@ -91,6 +91,11 @@ import { WeeklyBusinessReview } from "../ui/WeeklyBusinessReview";
 import { WeeklyReflectionTab } from "../ui/WeeklyReflectionTab";
 
 interface InviteRecord { code: string; firstName: string; lastName: string; email: string; phone?: string; role: string; hourlyRate: number; createdAt: string; used?: boolean; permissions?: Record<string, boolean>; isNewHire?: boolean; }
+
+// AUDIT FIX (2026-12-21) — payroll totals, per-job rows and Mark Paid each
+// counted hours differently. One rule everywhere: the hours logged on the
+// job, or its planned hours when none were logged.
+const paidHours = (j: any): number => Number(j?.loggedHours) > 0 ? Number(j.loggedHours) : (Number(j?.duration) || 0);
 
 const PERMISSION_DEFS_EMP = [
   { key: "can_view_jobs",          label: "View assigned jobs",    desc: "See their schedule" },
@@ -201,7 +206,7 @@ function PayrollCalendar({ employees, jobs = [] }: { employees: any[]; jobs?: an
     });
     if (empNames.length === 0) empNames.push("Unassigned");
     empNames.forEach(name => {
-      (jobsByDay[dateKey] ||= []).push({ empName: name, hours: Number(j.loggedHours) || 0, address: j.address || "—", status: j.status });
+      (jobsByDay[dateKey] ||= []).push({ empName: name, hours: j.status === "completed" ? paidHours(j) : (Number(j.loggedHours) || 0), address: j.address || "—", status: j.status });
     });
     const seen = (countedJobIdsByDay[dateKey] ||= new Set());
     if (!seen.has(j.id)) {
@@ -707,7 +712,7 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
     const todayStr = shiftDayStr();
     const jobHoursOn = (date: string) => jobs
       .filter((j: any) => crewIncludesEmployee(j.crew, emp.id, emp.user_id) && j.status === "completed" && j.scheduledDate === date)
-      .reduce((s: number, j: any) => s + Number(j.loggedHours || j.duration || 0), 0);
+      .reduce((s: number, j: any) => s + paidHours(j), 0);
     let live: { date: string; hours: number } | undefined;
     if (emp?.dayClockInAt) {
       const dayPausedMinutes = Number(emp.dayPausedMinutes) || 0;
@@ -724,7 +729,7 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
     const emp = employees.find((e: any) => e.id === empId);
     const jobHours = jobs
       .filter(j => crewIncludesEmployee(j.crew, empId, emp?.user_id) && j.status === "completed" && j.scheduledDate >= startDate && j.scheduledDate <= endDate)
-      .reduce((s, j) => s + Number(j.loggedHours || j.duration || 0), 0);
+      .reduce((s, j) => s + paidHours(j), 0);
     const topUp = emp ? shiftTopUpHours(emp, startDate, endDate) : 0;
     return jobHours + topUp;
   };
@@ -758,7 +763,7 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
     }
     const jobPay = jobs
       .filter((j: any) => crewIncludesEmployee(j.crew, emp.id, emp.user_id) && j.status === "completed" && j.scheduledDate >= startDate && j.scheduledDate <= endDate)
-      .reduce((s: number, j: any) => s + Number(j.loggedHours || j.duration || 0) * getEffectiveRate(emp, j), 0);
+      .reduce((s: number, j: any) => s + paidHours(j) * getEffectiveRate(emp, j), 0);
     const topUp = shiftTopUpHours(emp, startDate, endDate);
     const topUpPay = topUp * (Number(emp.hourlyRate) || 0);
     if (topUp > 0) {
@@ -787,17 +792,20 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
   // date) as the modal's togglePeriod, so marking paid here and there can
   // never disagree — just usable directly from the Payroll tab.
   const getCurrentPayPeriod = (emp: any) => {
-    const empJobs = jobs.filter((j: any) => crewIncludesEmployee(j.crew, emp.id, emp.user_id) && j.status === "completed" && Number(j.loggedHours) > 0);
+    const empJobs = jobs.filter((j: any) => crewIncludesEmployee(j.crew, emp.id, emp.user_id) && j.status === "completed" && paidHours(j) > 0);
     // ISSUE 2 — fixed-anchor period (see getPayPeriodBounds's comment) so
     // this can never disagree with the employee's own Pay tab, or with
     // itself on a later render/reload, the way a "today minus 13 days"
     // sliding window did.
     const { start: s, end: e } = getPayPeriodBounds();
     const pJobs = empJobs.filter((j: any) => j.scheduledDate >= s && j.scheduledDate <= e);
-    const hrs = Math.round(pJobs.reduce((acc: number, j: any) => acc + Number(j.loggedHours || 0), 0) * 10) / 10;
-    const pay = Math.round(pJobs.reduce((acc: number, j: any) => acc + Number(j.loggedHours || 0) * getEffectiveRate(emp, j), 0) * 100) / 100;
+    const hrs = Math.round(pJobs.reduce((acc: number, j: any) => acc + paidHours(j), 0) * 10) / 10;
+    // AUDIT FIX (2026-12-21) — Mark Paid left out shift time no job covered,
+    // so it paid less than the gross pay shown on the Payroll tab.
+    const topUp = shiftTopUpHours(emp, s, e);
+    const pay = Math.round((pJobs.reduce((acc: number, j: any) => acc + paidHours(j) * getEffectiveRate(emp, j), 0) + topUp * (Number(emp.hourlyRate) || 0)) * 100) / 100;
     const paidPeriods: Record<string, "paid" | "unpaid"> = emp.paidPeriods || {};
-    return { start: s, end: e, hours: hrs, pay, status: paidPeriods[s] || "unpaid" };
+    return { start: s, end: e, hours: Math.round((hrs + topUp) * 10) / 10, pay, status: paidPeriods[s] || "unpaid" };
   };
   const markPeriodPaidFor = (emp: any, periodStart: string, nextStatus: "paid" | "unpaid", periodEnd?: string, amount?: number) => {
     const next = { ...(emp.paidPeriods || {}), [periodStart]: nextStatus };
@@ -888,7 +896,7 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
   // every jobs/employees poll.
   const renderJobBreakdownRow = (emp: any, j: any) => {
     const rate = getEffectiveRate(emp, j);
-    const jobPay = Number(j.loggedHours || 0) * rate;
+    const jobPay = paidHours(j) * rate;
     const paidJobs: Record<string, "paid" | "unpaid"> = (emp as any).paidJobs || {};
     const status = paidJobs[j.id] || "unpaid";
     return (
@@ -896,11 +904,11 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
         <div className="flex-1 min-w-0 truncate text-white/70">{j.scheduledDate} · {j.address?.split(",")[0] || "—"}</div>
         <input
           type="number" min="0" step="0.25"
-          defaultValue={j.loggedHours || 0}
-          key={j.id + ":" + j.loggedHours}
+          defaultValue={paidHours(j)}
+          key={j.id + ":" + paidHours(j)}
           onBlur={e => {
             const next = Math.max(0, Number(e.target.value) || 0);
-            if (next !== (j.loggedHours || 0)) updateJobHours(j.id, next);
+            if (next !== paidHours(j)) updateJobHours(j.id, next);
           }}
           className="w-14 text-center bg-black/40 border border-white/10 rounded-md text-white/80 focus:border-red-500/60 focus:outline-none"
         />
@@ -1083,8 +1091,8 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
             const todayStr = shiftDayStr();
             const weekStart = (() => { const d = new Date(); d.setDate(d.getDate() - d.getDay()); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
             const allCompleted = jobs.filter((j: any) => crewIncludesEmployee(j.crew, e.id, (e as any).user_id) && j.status === "completed");
-            const hoursToday = allCompleted.filter((j: any) => j.scheduledDate === todayStr).reduce((s: number, j: any) => s + Number(j.loggedHours || j.duration || 0), 0);
-            const hoursWeek = allCompleted.filter((j: any) => j.scheduledDate >= weekStart).reduce((s: number, j: any) => s + Number(j.loggedHours || j.duration || 0), 0);
+            const hoursToday = allCompleted.filter((j: any) => j.scheduledDate === todayStr).reduce((s: number, j: any) => s + paidHours(j), 0);
+            const hoursWeek = allCompleted.filter((j: any) => j.scheduledDate >= weekStart).reduce((s: number, j: any) => s + paidHours(j), 0);
             const expanded = expandedHoursEmpId === e.id;
             return (
               <Glass key={e.id} className="p-3">
@@ -1161,8 +1169,8 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
                 const todayStr = shiftDayStr();
                 const weekStart = (() => { const d = new Date(); d.setDate(d.getDate() - d.getDay()); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
                 const allCompleted = jobs.filter((j: any) => crewIncludesEmployee(j.crew, e.id, (e as any).user_id) && j.status === "completed");
-                const hoursToday = allCompleted.filter((j: any) => j.scheduledDate === todayStr).reduce((s: number, j: any) => s + Number(j.loggedHours || j.duration || 0), 0);
-                const hoursWeek = allCompleted.filter((j: any) => j.scheduledDate >= weekStart).reduce((s: number, j: any) => s + Number(j.loggedHours || j.duration || 0), 0);
+                const hoursToday = allCompleted.filter((j: any) => j.scheduledDate === todayStr).reduce((s: number, j: any) => s + paidHours(j), 0);
+                const hoursWeek = allCompleted.filter((j: any) => j.scheduledDate >= weekStart).reduce((s: number, j: any) => s + paidHours(j), 0);
                 const expanded = expandedHoursEmpId === e.id;
                 return <React.Fragment key={e.id}>
                 <tr className="border-b border-red-900/10 hover:bg-white/5">
@@ -1723,17 +1731,17 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
               defaults to "unpaid" until the owner explicitly marks it paid;
               paidPeriods is keyed by the period's start date. */}
           {f.id && (() => {
-            const empJobs = jobs.filter((j: any) => crewIncludesEmployee(j.crew, f.id, (f as any).user_id) && j.status === "completed" && Number(j.loggedHours) > 0);
+            const empJobs = jobs.filter((j: any) => crewIncludesEmployee(j.crew, f.id, (f as any).user_id) && j.status === "completed" && paidHours(j) > 0);
             const paidPeriods: Record<string, "paid" | "unpaid"> = f.paidPeriods || {};
             const now = new Date();
             const periods = Array.from({ length: 6 }, (_, i) => {
               const end = new Date(now); end.setDate(end.getDate() - i * 14);
               const start = new Date(end); start.setDate(start.getDate() - 13);
-              const s = start.toISOString().slice(0, 10);
-              const e = end.toISOString().slice(0, 10);
+              const s = localDateKey(start);
+              const e = localDateKey(end);
               const pJobs = empJobs.filter((j: any) => j.scheduledDate >= s && j.scheduledDate <= e);
-              const hrs = Math.round(pJobs.reduce((acc: number, j: any) => acc + Number(j.loggedHours || 0), 0) * 10) / 10;
-              const pay = pJobs.reduce((acc: number, j: any) => acc + Number(j.loggedHours || 0) * getEffectiveRate(f, j), 0);
+              const hrs = Math.round(pJobs.reduce((acc: number, j: any) => acc + paidHours(j), 0) * 10) / 10;
+              const pay = pJobs.reduce((acc: number, j: any) => acc + paidHours(j) * getEffectiveRate(f, j), 0);
               return { start: s, end: e, label: i === 0 ? "Current" : `${start.toLocaleDateString("en-US", { month: "short", day: "numeric" })} – ${end.toLocaleDateString("en-US", { month: "short", day: "numeric" })}`, hours: hrs, pay: Math.round(pay * 100) / 100, status: paidPeriods[s] || "unpaid" };
             }).filter(p => p.hours > 0);
             const totalPaid = periods.filter(p => p.status === "paid").reduce((s, p) => s + p.pay, 0);
@@ -1824,7 +1832,7 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
               hours), most recent first. */}
           {f.id && (() => {
             const jobRows = jobs
-              .filter((j: any) => crewIncludesEmployee(j.crew, f.id, (f as any).user_id) && j.status === "completed" && Number(j.loggedHours) > 0)
+              .filter((j: any) => crewIncludesEmployee(j.crew, f.id, (f as any).user_id) && j.status === "completed" && paidHours(j) > 0)
               .sort((a: any, b: any) => (b.scheduledDate || "").localeCompare(a.scheduledDate || ""))
               .slice(0, 25);
             if (jobRows.length === 0) return null;
@@ -1834,7 +1842,7 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
                 <div className="space-y-1 max-h-64 overflow-y-auto">
                   {jobRows.map((j: any) => {
                     const cust = customers?.find?.((c: any) => c.id === j.customerId);
-                    const hrs = Number(j.loggedHours) || 0;
+                    const hrs = paidHours(j);
                     const pay = hrs * getEffectiveRate(f, j);
                     return (
                       <div key={j.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/30 border border-white/5 text-xs">
@@ -1860,10 +1868,10 @@ export function EmployeesPage({ employees = [], setEmployees, jobs = [], setJobs
             const paidDays: Record<string, "paid" | "unpaid"> = f.paidDays || {};
             const days = Array.from({ length: 14 }, (_, i) => {
               const d = new Date(); d.setDate(d.getDate() - i);
-              const key = d.toISOString().slice(0, 10);
-              const dayJobs = jobs.filter((j: any) => crewIncludesEmployee(j.crew, f.id, (f as any).user_id) && j.scheduledDate === key && Number(j.loggedHours) > 0);
-              const hours = Math.round(dayJobs.reduce((s: number, j: any) => s + Number(j.loggedHours || 0), 0) * 100) / 100;
-              const pay = Math.round(dayJobs.reduce((s: number, j: any) => s + Number(j.loggedHours || 0) * getEffectiveRate(f, j), 0) * 100) / 100;
+              const key = localDateKey(d);
+              const dayJobs = jobs.filter((j: any) => crewIncludesEmployee(j.crew, f.id, (f as any).user_id) && j.scheduledDate === key && j.status === "completed" && paidHours(j) > 0);
+              const hours = Math.round(dayJobs.reduce((s: number, j: any) => s + paidHours(j), 0) * 100) / 100;
+              const pay = Math.round(dayJobs.reduce((s: number, j: any) => s + paidHours(j) * getEffectiveRate(f, j), 0) * 100) / 100;
               return { key, label: d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }), hours, pay, status: paidDays[key] || "unpaid" };
             }).filter(d => d.hours > 0);
             // FIX 7 — same immediate-write fix as togglePeriod above: this

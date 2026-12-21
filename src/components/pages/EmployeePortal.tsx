@@ -43,6 +43,7 @@ import { orderDayStops, routeOrder, clock12, fmt, uid, today, localDateStr, loca
 import { customerPhone, telHref } from "../../lib/customerPhone";
 import { CallLink } from "../ui/CallLink";
 import { trackJobWrite, keepLocalJob } from "../../lib/jobSync";
+import { bookNextVisit } from "../../lib/finishVisit";
 import { isNetworkFailure, queueJobPatch, flushJobOutbox } from "../../lib/jobOutbox";
 import { computeDiscountsTotal } from "../../lib/utils";
 import { useOnlineStatus } from "../../hooks/useOnlineStatus";
@@ -2100,6 +2101,13 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
                   try {
                     await chargeSavedPaymentMethod(customer.stripeCustomerId!, customer.savedPaymentMethodId!, Math.round(priced.total * 100), "usd", `${(job as any).serviceCategory === "trash_can" ? "Trash can cleaning" : "Recurring job"} — ${job.address || ""}`, undefined, (job as any).owner_id);
                     toast(`Auto-charged ${fmt(priced.total)}${priced.tax > 0 ? ` (incl. ${fmt(priced.tax)} tax)` : ""} to card on file ✓`, "green");
+                    // AUDIT FIX (2026-12-21) — the job only showed paid after
+                    // the tip step, so closing the app there left a charged
+                    // card on an unpaid job (and it could be charged again).
+                    try {
+                      const paidRes: any = await Promise.resolve(onUpdateJob({ paymentStatus: "Paid", paymentType: "Card", amountCollected: priced.total } as any));
+                      if (paidRes?.error) toast("Card charged, but the job wasn't marked paid — tell the office so it isn't charged twice.", "yellow");
+                    } catch { toast("Card charged, but the job wasn't marked paid — tell the office so it isn't charged twice.", "yellow"); }
                     // No receipt here: every way out of the tip step below
                     // ("No tip — finish up" or a tip) already sends one, so
                     // sending here too texted the customer twice.
@@ -5021,11 +5029,14 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
         // and every trash visit is its own job row, so past 1,000 the crew
         // silently lost random stops. Read every page.
         const allData: any[] = [];
+        // Only a load that read every page may take away jobs the server no
+        // longer has (an owner-deleted job stayed on the crew's list).
+        let complete = false;
         for (let from = 0; from < 200000; from += 1000) {
           const { data: page, error: pageErr } = await (supabase as any).from("jobs").select("*").order("id", { ascending: true }).range(from, from + 999);
           if (pageErr || !Array.isArray(page)) break;
           allData.push(...page);
-          if (page.length < 1000) break;
+          if (page.length < 1000) { complete = true; break; }
         }
         let data: any[] = allData;
 
@@ -5043,21 +5054,26 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
           appliedSeq = fetchSeq;
           setJobs(prev => {
             const supabaseMap = new Map(data.map((j: any) => [j.id, j]));
-            const merged = prev.map(j => {
-              if (!supabaseMap.has(j.id)) return j;
-              if (keepLocalJob(j.id, fetchStartedAt)) return j;
+            const merged = prev.flatMap(j => {
+              if (!supabaseMap.has(j.id)) {
+                // Gone from the server (deleted by the owner): drop it, unless
+                // this phone just made or changed it and the save is pending.
+                if (complete && !keepLocalJob(j.id, fetchStartedAt)) return [];
+                return [j];
+              }
+              if (keepLocalJob(j.id, fetchStartedAt)) return [j];
               const remote = supabaseMap.get(j.id);
               const next = { ...j, ...remote };
-              // BLOCKER 2 fix — only let the local copy win when it actually
-              // HAS a value; previously this always overwrote with the local
-              // value even when undefined (e.g. right after a fresh page
-              // load before local state was populated), discarding perfectly
-              // good remote hours/clock data and making them look zeroed.
+              // AUDIT FIX (2026-12-21) — the phone's clock/lunch/hours used to
+              // win every time, so an owner clock-out or hours fix never
+              // showed and Finish counted from the old clock-in. A pending
+              // save on this phone is already kept by keepLocalJob above;
+              // otherwise the server wins, except a value the server lacks.
               EMPLOYEE_OWNED_FIELDS.forEach(f => {
                 const localVal = (j as any)[f];
-                if (localVal !== undefined && localVal !== null) next[f] = localVal;
+                if (!(f in (remote as any)) && localVal !== undefined && localVal !== null) next[f] = localVal;
               });
-              return next;
+              return [next];
             });
             const existingIds = new Set(prev.map(j => j.id));
             const added = data.filter((j: any) => !existingIds.has(j.id));
@@ -5342,7 +5358,10 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
   };
 
   const weekShiftTopUpHours = computeEmployeeShiftTopUp(weekStart, weekEnd);
-  const weekHours = weekJobs.reduce((s, j) => s + Number(j.loggedHours || 0), 0) + weekShiftTopUpHours;
+  // AUDIT FIX (2026-12-21) — only finished jobs here: the shift top-up only
+  // takes finished jobs' hours out of the shift, so an open job with hours
+  // on it was counted twice.
+  const weekHours = weekJobs.filter(j => j.status === "completed").reduce((s, j) => s + Number(j.loggedHours || 0), 0) + weekShiftTopUpHours;
   const weekJobsDone = weekJobs.filter(j => j.status === "completed").length;
   const weekPay = weekHours * (myEmployee?.hourlyRate || 0);
 
@@ -5353,7 +5372,7 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
 
   const payStart = (() => { const d = new Date(); d.setDate(d.getDate() - 14); return localDateKey(d); })();
   const periodJobs = myJobs.filter(j => j.status === "completed" && j.scheduledDate >= payStart);
-  const periodHours = periodJobs.reduce((s, j) => s + Number(j.loggedHours || j.duration || 0), 0);
+  const periodHours = periodJobs.reduce((s, j) => s + Number(j.loggedHours ?? j.duration ?? 0), 0) + computeEmployeeShiftTopUp(payStart, todayStr);
   const estimatedPay = periodHours * (myEmployee?.hourlyRate || 0);
 
   const activeClockJobs = myJobs.filter(j => !!j.clockInAt);
@@ -5499,50 +5518,15 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
   // for the same schedule.
   const createRecurringJob = (sourceJob: Job) => {
     if (!sourceJob.isRecurring) return;
-    const nextDate = computeNextRecurringDate(sourceJob, sourceJob.scheduledDate);
-    // BUG FIX (audit 2026-11-17) — completing a job twice (double tap, or the
-    // owner and crew both) booked the next visit twice. `jobs` here is from
-    // before this completion, so skip if it was already done or if the same
-    // visit is already on the schedule for that day.
+    // Completing a job twice (double tap, or owner and crew both) must not
+    // book the next visit twice. `jobs` here is from before this completion.
     const before: any = jobs.find(x => x.id === sourceJob.id);
     if (before?.status === "completed") return;
-    const dupe = jobs.some((x: any) => x.id !== sourceJob.id && x.customerId === sourceJob.customerId && x.scheduledDate === nextDate && x.status !== "cancelled" && (x.serviceCategory || "") === ((sourceJob as any).serviceCategory || "") && (x.title || "") === ((sourceJob as any).title || ""));
-    if (dupe) return;
-    void (async () => {
-    // Another device may have booked it already (this tab's list can be old).
-    if (await nextVisitBookedOnServer(sourceJob, nextDate)) return;
-    const nextJob: any = {
-      // BUG FIX (audit 2026-11-17) — the next visit copied this visit's
-      // cans-not-out fee; nextVisitBase drops it (and legacy bad fields).
-      ...nextVisitBase(sourceJob), id: uid(), status: "scheduled", scheduledDate: nextDate,
-      // Its own calendar events, not the finished job's (see lib/calendarSync.ts).
-      googleEventId: null, crewGoogleEventIds: {},
-      loggedHours: 0, clockInAt: null, arrivedAt: null, completedAt: null,
-      checklist: (sourceJob.checklist || []).map((ck: any) => ({ ...ck, done: false })),
-      preChecklist: (sourceJob.preChecklist || []).map((ck: any) => ({ ...ck, done: false })),
-      duringChecklist: (sourceJob.duringChecklist || []).map((ck: any) => ({ ...ck, done: false })),
-      postChecklist: (sourceJob.postChecklist || []).map((ck: any) => ({ ...ck, done: false })),
-      commLog: [], photos: [], chemicalsUsed: [], paymentStatus: undefined, amountCollected: undefined,
-    };
-    setJobs((prev: any[]) => [...prev, nextJob]);
-    (supabase as any).from("jobs").insert(nextJob)
-      .then(async (r: any) => {
-        if (r?.error) {
-          // FIX 14 — completedAt is a newer, optional column (migration
-          // 0015); if it isn't there yet, PostgREST rejects the whole insert
-          // — including `crew` — so the recurring job never reached Supabase
-          // and the employee (who reads jobs straight from Supabase) never
-          // saw it at all. Retry without it so the job still lands.
-          console.error("[Recurring] insert failed:", r.error.message, "— retrying with core columns");
-          const { completedAt, ...coreJob } = nextJob;
-          const retry = await (supabase as any).from("jobs").insert(coreJob);
-          if (retry?.error) { console.error("[Recurring] core-column retry also failed:", retry.error.message); toast?.("Job completed, but couldn't auto-schedule the next occurrence — " + retry.error.message, "red"); }
-          else toast?.("Next recurring job auto-scheduled for " + nextDate, "green");
-        }
-        else toast?.("Next recurring job auto-scheduled for " + nextDate, "green");
-      })
-      .catch((e: any) => { console.error("[Recurring] insert threw:", e?.message); toast?.("Job completed, but couldn't auto-schedule the next occurrence", "red"); });
-    })();
+    // AUDIT FIX (2026-12-21) — the crew app had its own older booking: a late
+    // trash finish counted from the scheduled day (next visit in the past),
+    // it missed visits the scheduler had booked, and a failed save left a
+    // fake visit on screen. Same shared booking as every other Finish now.
+    void bookNextVisit({ job: sourceJob, jobs, setJobs: setJobs as any, toast, ownerId: (sourceJob as any).owner_id });
   };
 
   // Tick every second when any job is clocked in so card timers update live
@@ -8083,16 +8067,29 @@ export function EmployeePortal({ empSession, setEmpSession, jobs, setJobs, emplo
                 try {
                   const result = await (supabase as any).from("employees").update(patch).eq("id", empId).select("id");
                   if (result?.error && isNetworkError(result.error)) { keepPauseOffline(); return; }
-                  if (result?.error) { toast("Failed to save — " + result.error.message, "red"); return; }
-                  if (!result?.data || result.data.length === 0) { toast("Failed to save — the server rejected the change", "red"); return; }
+                  // AUDIT FIX (2026-12-21) — a failed save left the screen
+                  // showing the new pause state. Put it back.
+                  const undoPause = () => { setOptimisticDayLunchStartAt(undefined); if (turningOn) setPauseMode(false); };
+                  if (result?.error) { undoPause(); toast("Failed to save — " + result.error.message, "red"); return; }
+                  if (!result?.data || result.data.length === 0) { undoPause(); toast("Failed to save — the server rejected the change", "red"); return; }
                   refetchEmployees?.();
                   if (turningOn) {
                     toast(isLunch ? "Lunch started — timer paused 🍽️" : "Timer paused ⏸");
                   } else {
                     toast("Timer resumed ▶");
+                    // AUDIT FIX (2026-12-21) — the break came off the day's
+                    // hours but never off the job being worked, so job hours
+                    // (and job-based pay) counted lunch. Add it to each open
+                    // job's break minutes, which Finish already subtracts.
+                    const pauseMins = Math.round(currentPauseMs / 60000);
+                    if (pauseMins > 0 && !(settings as any)?.paidLunchBreaks) {
+                      myJobs.filter((j: any) => j.status !== "completed" && j.status !== "cancelled" && (j.clockInAt || j.arrivedAt) && (Number(j.clockInAt || j.arrivedAt) <= Date.now() - currentPauseMs))
+                        .forEach((j: any) => { updateJob(j.id, { lunchMinutes: (Number(j.lunchMinutes) || 0) + pauseMins } as any); });
+                    }
                   }
                 } catch (e: any) {
                   if (isNetworkError(e)) { keepPauseOffline(); return; }
+                  setOptimisticDayLunchStartAt(undefined); if (turningOn) setPauseMode(false);
                   toast("Couldn't save to the server: " + (e?.message || ""), "red");
                 }
               };
