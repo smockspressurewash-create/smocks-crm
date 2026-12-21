@@ -1716,6 +1716,10 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     // entirely in the owner's read-only "Team Portal" preview (isPreview) so
     // walking through the wizard there doesn't fire a real "job completed"
     // email about a completion that was never actually saved.
+    // AUDIT FIX (2026-12-21) — the owner email and customer texts went out
+    // before the save, so a failed save still texted 'all finished' and the
+    // next stop 'on my way'. They now run only once the save lands.
+    const sendFollowUps = () => {
     if (!isPreview) emailOwnerJobDone(patch);
     // FEATURE — "text... once the job is finished." OTW/Running Late/
     // Arrived already text the customer at each stage; completion was the
@@ -1736,6 +1740,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
     }
     // Automatic "on my way" text with ETA to the next stop (lib/onMyWay.ts).
     sendAutoOnMyWay({ finished: job, next: nextJob, customer: nextJobCustomer, settings, toast, logOnNextJob: onUpdateOtherJob, isPreview });
+    };
     setCompleteSummary({ hours: hrs, amount: Number(job.amount) || 0, paymentStatus: paymentStatus === "Paid" ? `Paid (${patch.paymentType})` : invoiceSent ? "Unpaid — Invoice Sent" : "Unpaid" });
     setCompleteStep("summary");
     try {
@@ -1747,6 +1752,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
       } else {
         haptic([15, 60, 15]);
         toast("✅ Job completed successfully", "green");
+        try { sendFollowUps(); } catch (fe) { console.warn("[Complete Job] follow-ups failed:", fe); }
       }
     } catch (e: any) {
       console.error("[Complete Job] — error:", e?.message || e);

@@ -938,7 +938,14 @@ export function InboxPage({ listKey = 0, threads = [], setThreads, customers = [
     } finally { setSending(false); }
   };
 
+  // A double tap on Send texted the customer twice.
+  const startingNewRef = useRef(false);
   const startNew = async () => {
+    if (startingNewRef.current) return;
+    startingNewRef.current = true;
+    try { await startNewInner(); } finally { startingNewRef.current = false; }
+  };
+  const startNewInner = async () => {
     if (!newDraft.to.trim() || !newDraft.body.trim()) return;
     // Was `c.phone?.includes(newDraft.phone)` — an empty phone (email
     // message) matched the first customer with any phone number.
