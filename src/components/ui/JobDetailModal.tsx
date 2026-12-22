@@ -47,6 +47,7 @@ import { GSel } from "./GSel";
 import { GTxt } from "./GTxt";
 import { Modal } from "./Modal";
 import { InvoicePreviewModal } from "./InvoicePreviewModal";
+import { InvoiceSheet } from "./InvoiceSheet";
 import { StripePaymentModal } from "./StripePaymentModal";
 import { MarkJobPaidPicker } from "./MarkJobPaidPicker";
 import { Badge } from "./Badge";
@@ -238,6 +239,8 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
   const [markPaidOpen, setMarkPaidOpen] = useState(false);
   const [sendingReview, setSendingReview] = useState(false);
   const [showInvoicePreview, setShowInvoicePreview] = useState(false);
+  // Will (2026-12-22): view the invoice that was sent, right from the job.
+  const [showInvoiceView, setShowInvoiceView] = useState(false);
   const [commType, setCommType] = useState("note");
   const [chemName, setChemName] = useState("");
   const [chemGal, setChemGal] = useState(0);
@@ -728,6 +731,8 @@ export function JobDetailModal({ jobId, job, onClose, customers = [], employees 
   // amount directly and marks the job paid. Mirrors markPaidViaStripe in
   // InvoicesPage.tsx.
   const linkedInvoice = (estimates || []).find((e: any) => e.jobId === jobId && e.invoiced);
+  // The invoice to show under "View Invoice": this job's newest one that wasn't deleted.
+  const viewableInvoice: any = [...(estimates || [])].reverse().find((e: any) => e.jobId === jobId && e.invoiced && !e.deletedAt) || null;
   const chargeCardSuccess = async (paymentIntentId: string) => {
     updateJob(jobId, { paymentStatus: "Paid", paymentType: "Card" as any, amountCollected: Number(job.amount) || 0, stripePaymentIntentId: paymentIntentId, stripePaymentStatus: "paid" } as any);
     if (linkedInvoice) {
@@ -1692,10 +1697,20 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
                 <button onClick={() => setMarkPaidOpen(true)} data-mark-paid className="px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/70 hover:text-white text-xs transition">
                   Mark Paid
                 </button>
+                {viewableInvoice && (
+                  <button onClick={() => setShowInvoiceView(true)} data-view-invoice className="px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/70 hover:text-white text-xs transition">
+                    <Eye size={11} className="inline mr-1" />View Invoice
+                  </button>
+                )}
                 <GBtn onClick={sendInvoice} disabled={sendingInvoice} className="!text-xs !py-1.5">
-                  {sendingInvoice ? "Sending…" : <><Send size={11} className="inline mr-1" />Send Invoice</>}
+                  {sendingInvoice ? "Sending…" : <><Send size={11} className="inline mr-1" />{viewableInvoice && job.invoiceSentAt ? "Resend Invoice" : "Send Invoice"}</>}
                 </GBtn>
               </div>
+            )}
+            {job.paymentStatus === "Paid" && viewableInvoice && (
+              <button onClick={() => setShowInvoiceView(true)} data-view-invoice className="px-2 py-1.5 rounded-lg border border-white/10 bg-white/5 text-white/70 hover:text-white text-xs transition flex-shrink-0">
+                <Eye size={11} className="inline mr-1" />View Invoice
+              </button>
             )}
           </Glass>
         )}
@@ -2444,6 +2459,9 @@ ${job.notes ? `<div class="section"><h2>Job Notes</h2><p>${job.notes}</p></div>`
 
         <div className="flex justify-end"><GBtn onClick={onClose}>Done</GBtn></div>
       </div>
+      <Modal open={showInvoiceView && !!viewableInvoice} onClose={() => setShowInvoiceView(false)} title="Invoice" maxW="max-w-2xl">
+        <InvoiceSheet invoice={viewableInvoice} customer={c} companyName={settings?.companyName || "Crew Boss"} />
+      </Modal>
       <InvoicePreviewModal
         open={showInvoicePreview}
         onClose={() => setShowInvoicePreview(false)}

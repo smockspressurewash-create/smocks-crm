@@ -2008,6 +2008,16 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               // trash stops did, and only the My Work card's own Finish button
               // did for cleaning jobs). Every repeating job books it now.
               onJobCompleted={(done: any) => { if (done.isRecurring) ownerBookNextVisit(done); }}
+              // Will (2026-12-22): send and view the invoice right from a
+              // finished job here, not only from the Jobs page. Cleaning jobs
+              // only; trash stops have their own charge/finish buttons.
+              {...(j.serviceCategory !== "trash_can" ? {
+                invoice: [...(estimates || [])].reverse().find((e: any) => e.jobId === j.id && e.invoiced && !e.deletedAt) || null,
+                onSendInvoice: () => {
+                  if (!c?.email) { toast?.("This customer has no email on file. Add one on their customer page first.", "red"); return; }
+                  setOwnerDetailId(null); setPreviewInvoiceJob(j);
+                },
+              } : {})}
               // Owner request 2026-12-03: the trash stop screen's one-tap
               // Finish does what "Finish job" on My Work does — books the
               // next visit, texts the next stop "on my way", charges the

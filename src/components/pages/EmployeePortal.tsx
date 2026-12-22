@@ -1,5 +1,6 @@
 ﻿import React, { useState, useEffect, useRef } from "react";
 import { jobTaxSplit, tolerantJobWrite } from "../../lib/jobWrite";
+import { InvoiceSheet } from "../ui/InvoiceSheet";
 import { saveShiftDay, fetchShiftDays, shiftHoursByDay, extraShiftHours, isNetworkError, type ShiftDay } from "../../lib/shiftLog";
 import { queueClockChange, mergedPendingPatch, replayClockChanges, pendingClockChanges } from "../../lib/offlineClock";
 import {
@@ -415,7 +416,7 @@ const ARRIVAL_PROMPT_RADIUS_METERS = 150;
 // streamlined, mobile-optimized job view a field employee sees (sign-off,
 // checklist with photo upload, clock in/out — no admin fields) instead of
 // opening the full JobDetailModal for a job the OWNER is personally working.
-export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, companyName = "the company", onComplete, perms: permsOverride, maxLunchMinutes = 30, onJobCompleted, googleMapsKey = "", paidLunchBreaks = false, signOffDisclaimer = "", settings = {} as AppSettings, setEstimates = (() => {}) as any, setCustomers = (() => {}) as any, nextJob = null, nextJobCustomer = null, onUpdateOtherJob, laterJobsToday = [], onArrived, autoComplete = false, employeeName = "", employeeEmail = "", isPreview = false, employees = [] as Employee[], chemicals = [] as any[], busyDates = [] as string[], isOwnerSelf = false }: {
+export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, companyName = "the company", onComplete, perms: permsOverride, maxLunchMinutes = 30, onJobCompleted, googleMapsKey = "", paidLunchBreaks = false, signOffDisclaimer = "", settings = {} as AppSettings, setEstimates = (() => {}) as any, setCustomers = (() => {}) as any, nextJob = null, nextJobCustomer = null, onUpdateOtherJob, laterJobsToday = [], onArrived, autoComplete = false, employeeName = "", employeeEmail = "", isPreview = false, employees = [] as Employee[], chemicals = [] as any[], busyDates = [] as string[], isOwnerSelf = false, invoice = null as any, onSendInvoice = null as null | (() => void) }: {
   job: Job; customer?: Customer; onBack: () => void;
   onUpdateJob: (patch: Partial<Job>) => void | Promise<any>; toast: (msg: string, tone?: any) => void;
   companyName?: string; onComplete?: () => void; perms?: Record<string, boolean>; maxLunchMinutes?: number;
@@ -439,6 +440,10 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   // Owner request 2026-12-03: the trash stop Finish button then skips the
   // "a job was completed" email to the owner, who just finished it himself.
   isOwnerSelf?: boolean;
+  /** Owner dashboard (Will 2026-12-22): this job's invoice, to view it here. */
+  invoice?: any;
+  /** Owner dashboard: opens the Send Invoice preview for this job. */
+  onSendInvoice?: null | (() => void);
 }) {
   const effPerms = { ...DEFAULT_PERMISSIONS, ...(permsOverride || {}) };
   // Owner request 2026-12-03 (Will, trash can routes on his phone: the job
@@ -448,6 +453,7 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
   // Cleaning jobs keep the full screen below exactly as it was.
   const compactTrash = job.serviceCategory === "trash_can";
   const [moreOpen, setMoreOpen] = useState(false);
+  const [invoiceViewOpen, setInvoiceViewOpen] = useState(false);
   // Cleaning jobs on a phone: Running Late, Report Problem and Can't Finish
   // fold under one "More actions" button (owner request 2026-12-03).
   const [extrasOpen, setExtrasOpen] = useState(false);
@@ -2765,7 +2771,26 @@ export function JobDetailView({ job, customer, onBack, onUpdateJob, toast, compa
                 {job.loggedHours ? ` · ${job.loggedHours}h worked` : ""}
               </div>
             </div>
+            {/* Will (2026-12-22): "you click a job is done… there's nowhere to
+                click send invoice". The owner dashboard passes onSendInvoice. */}
+            {!isPreview && (onSendInvoice || invoice) && (
+              <div className="flex flex-col gap-1.5 flex-shrink-0">
+                {invoice && (
+                  <button onClick={() => setInvoiceViewOpen(o => !o)} data-view-invoice className="px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 text-white/80 text-xs font-semibold">
+                    {invoiceViewOpen ? "Hide Invoice" : "View Invoice"}
+                  </button>
+                )}
+                {onSendInvoice && job.paymentStatus !== "Paid" && (
+                  <button onClick={onSendInvoice} data-send-invoice className="px-3 py-1.5 rounded-lg bg-green-700 hover:bg-green-600 text-white text-xs font-semibold">
+                    {invoice && job.invoiceSentAt ? "Resend Invoice" : "Send Invoice"}
+                  </button>
+                )}
+              </div>
+            )}
           </Glass>
+        )}
+        {job.status === "completed" && invoice && invoiceViewOpen && (
+          <InvoiceSheet invoice={invoice} customer={customer} companyName={companyName} />
         )}
 
         {compactTrashBlock}
