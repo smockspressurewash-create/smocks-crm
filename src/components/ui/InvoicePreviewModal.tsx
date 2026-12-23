@@ -14,6 +14,8 @@ export interface InvoicePreviewData {
   tax?: number;
   companyName: string;
   payLink: string;
+  // Set when the customer has no email: the invoice link is texted here instead.
+  textTo?: string;
 }
 
 // Shown before any invoice email actually sends — lets the owner see the
@@ -46,6 +48,11 @@ export function InvoicePreviewModal({
   return (
     <Modal open={open} onClose={onClose} title="Preview Invoice" maxW="max-w-lg">
       <div className="space-y-4">
+        {data.textTo && (
+          <div data-invoice-by-text className="p-2.5 rounded-xl border border-yellow-700/40 bg-yellow-950/20 text-xs text-yellow-200">
+            No email on file for {data.customerName}. Send will text a short message with the invoice link to {data.textTo} instead of this email.
+          </div>
+        )}
         <div>
           <label className="text-xs text-white/60 mb-1 block">Subject</label>
           <GInput value={subject} onChange={e => setSubject(e.target.value)} />

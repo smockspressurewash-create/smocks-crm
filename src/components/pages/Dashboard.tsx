@@ -210,7 +210,10 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
   const sendDashInvoice = async (job: any, subject: string, bodyHtml: string) => {
     console.log("[SendInvoice] sendDashInvoice called — job:", job.id, "customer:", job.customerId);
     const cust = customers.find((c: any) => c.id === job.customerId);
-    if (!cust?.email) { console.warn("[SendInvoice] aborting — no email on file for customer", job.customerId); toast?.("Customer has no email on file", "red"); return; }
+    // Will (2026-12-22): a customer with only a phone number gets the invoice by
+    // text, the same as sending it from the job window.
+    if (!cust?.email && !cust?.phone) { console.warn("[SendInvoice] aborting — no email or phone on file for customer", job.customerId); toast?.("Customer has no email or phone on file", "red"); return; }
+    const byText = !cust.email;
     setSendingDashInvoiceId(job.id);
     try {
       // Sales tax always on the invoice (lib/salesTax.ts): added when the job was priced without it.
@@ -268,19 +271,24 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
       // always settles so `finally` runs and the button resets. sendOwnerGmailOnly
       // (lib/messaging.ts) already auto-refreshes the Google session on a 401
       // and retries once before giving up.
-      console.log("[SendInvoice] sending via Gmail to", cust.email);
+      console.log("[SendInvoice] sending via", byText ? "text to " + cust.phone : "Gmail to " + cust.email);
       // FEATURE (owner report) — a failed email now opens the send report
       // with the reason and the invoice's pay link to copy, instead of a
       // short toast; the invoice itself is already saved, so the link works.
       const invShare = `Hi ${cust.firstName}! Your invoice for ${fmt(newInv.total)} from ${(settings as any)?.companyName || "Crew Boss"} is ready: ${payLink}`;
       let emailRes;
-      try { emailRes = okResult("email", cust.email, (await withTimeout(sendOwnerGmailOnly(settings as any, cust.email, subject, html), 25000, "Invoice email")) || undefined); }
+      const sendText = async () => {
+        const info = await withTimeout(twilioSend(settings as any, cust.phone, invShare), 25000, "Invoice text");
+        logOutboundSmsToInbox({ contactName: `${cust.firstName} ${cust.lastName || ""}`.trim(), contactPhone: cust.phone, customerId: cust.id, body: invShare }).catch(() => {});
+        return okResult("sms", cust.phone, info);
+      };
+      try { emailRes = byText ? await sendText() : okResult("email", cust.email, (await withTimeout(sendOwnerGmailOnly(settings as any, cust.email, subject, html), 25000, "Invoice email")) || undefined); }
       catch (err: any) {
-        console.error("[SendInvoice] email failed:", err?.message || err);
-        showSendReport({ title: "Send Invoice", customerName: `${cust.firstName} ${cust.lastName || ""}`.trim(), link: payLink, linkLabel: "Invoice link", shareText: invShare, results: [failResult("email", cust.email, err)] });
+        console.error("[SendInvoice] send failed:", err?.message || err);
+        showSendReport({ title: "Send Invoice", customerName: `${cust.firstName} ${cust.lastName || ""}`.trim(), link: payLink, linkLabel: "Invoice link", shareText: invShare, results: [byText ? failResult("sms", cust.phone, err) : failResult("email", cust.email, err)] });
         return;
       }
-      console.log("[SendInvoice] Gmail send resolved ✓");
+      console.log("[SendInvoice] send resolved ✓");
       const jobPatch = { invoiceSentAt: today(), paymentType: "Invoice", paymentStatus: job.paymentStatus === "Paid" ? job.paymentStatus : "Pending" };
       setJobs((prev: any[]) => prev.map((j: any) => j.id === job.id ? { ...j, ...jobPatch } : j));
       // AUDIT FIX — this write was fully silent (console-only). The email
@@ -2014,7 +2022,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
               {...(j.serviceCategory !== "trash_can" ? {
                 invoice: [...(estimates || [])].reverse().find((e: any) => e.jobId === j.id && e.invoiced && !e.deletedAt) || null,
                 onSendInvoice: () => {
-                  if (!c?.email) { toast?.("This customer has no email on file. Add one on their customer page first.", "red"); return; }
+                  if (!c?.email && !c?.phone) { toast?.("This customer has no email or phone on file. Add one on their customer page first.", "red"); return; }
                   setOwnerDetailId(null); setPreviewInvoiceJob(j);
                 },
               } : {})}
@@ -2449,7 +2457,7 @@ export function Dashboard({ jobs = [], setJobs = (() => {}) as any, customers = 
           const cust = customers.find((c: any) => c.id === previewInvoiceJob.customerId);
           // Sales tax: the email says what the invoice will really charge.
           const priced = jobPriceWithTax(previewInvoiceJob, settings);
-          return { customerName: cust?.firstName || "Customer", address: previewInvoiceJob.address || "", amount: priced.total, tax: priced.tax, companyName: settings?.companyName || "Crew Boss", payLink: "" };
+          return { customerName: cust?.firstName || "Customer", address: previewInvoiceJob.address || "", amount: priced.total, tax: priced.tax, companyName: settings?.companyName || "Crew Boss", payLink: "", textTo: cust?.email ? "" : cust?.phone || "" };
         })() : null}
       />
     </div>
